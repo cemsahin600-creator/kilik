@@ -921,7 +921,8 @@
       this.height = Math.max(340, mountEl.clientHeight || 480);
       this.scene = new THREE.Scene();
       this.camera = new THREE.PerspectiveCamera(34, this.width / this.height, 0.1, 40);
-      this.camera.position.set(0, 1.05, 4.15);
+      this.camera.position.set(0, 0.08, 3.45);
+      this.camera.lookAt(0, -0.05, 0);
 
       this.renderer = new THREE.WebGLRenderer({
         antialias: true,
@@ -932,13 +933,13 @@
       this.renderer.setSize(this.width, this.height);
       if (THREE.SRGBColorSpace) this.renderer.outputColorSpace = THREE.SRGBColorSpace;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = 1.18;
+      this.renderer.toneMappingExposure = 1.32;
 
       mountEl.innerHTML = '';
       mountEl.appendChild(this.renderer.domElement);
 
       this.root = new THREE.Group();
-      this.root.position.y = -0.92;
+      this.root.position.y = -0.84;
       this.scene.add(this.root);
 
       this.garmentGroup = new THREE.Group();
@@ -1121,14 +1122,14 @@
           this.garmentGroup.add(placket);
         }
 
-        // Sleeves
+        // Sleeves positioned cleanly outside shoulders
         [-1, 1].forEach((side) => {
           const sLen = isShortSleeve ? 0.24 : 0.50;
           const sY = isShortSleeve ? 1.34 : 1.21;
-          const sGeo = new THREE.CylinderGeometry(0.068, isShortSleeve ? 0.060 : 0.048, sLen, 22);
+          const sGeo = new THREE.CylinderGeometry(0.068, isShortSleeve ? 0.058 : 0.046, sLen, 22);
           const sleeve = new THREE.Mesh(sGeo, mat);
-          sleeve.position.set(side * (isShortSleeve ? 0.27 : 0.285), sY, 0.005);
-          sleeve.rotation.z = side * 0.13;
+          sleeve.position.set(side * (isShortSleeve ? 0.28 : 0.295), sY, 0.005);
+          sleeve.rotation.z = side * 0.16;
           this.garmentGroup.add(sleeve);
         });
       }
@@ -1172,7 +1173,7 @@
         const ankleR = (bottom.Alt_Kategori || '').includes('Jogger') ? 0.056 : 0.068;
         [-1, 1].forEach((side) => {
           const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.104, isShorts ? 0.088 : ankleR, legLen, 26), mat);
-          leg.position.set(side * 0.105, legY, 0);
+          leg.position.set(side * 0.112, legY, 0);
           this.garmentGroup.add(leg);
         });
       }
