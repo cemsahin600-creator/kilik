@@ -1,5 +1,5 @@
-/* Kılık PWA Service Worker v2 — Relative paths for GitHub Pages compatibility */
-const CACHE_NAME = 'kilik-pwa-v2';
+/* Kılık PWA Service Worker v3 — Relative paths for GitHub Pages compatibility */
+const CACHE_NAME = 'kilik-pwa-v3';
 
 const STATIC_ASSETS = [
   './',
@@ -7,6 +7,7 @@ const STATIC_ASSETS = [
   './style.css',
   './app.js',
   './manifest.json',
+  './assets/mannequin-base.jpg',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/icon-maskable-512.png',
@@ -54,23 +55,6 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
 
-  // Cache-first for Three.js CDN so 3D mannequin works offline after first visit
-  if (url.hostname === 'cdn.jsdelivr.net' && url.pathname.includes('three')) {
-    event.respondWith(
-      caches.match(req).then((cached) => {
-        if (cached) return cached;
-        return fetch(req).then((res) => {
-          if (res && res.status === 200) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        }).catch(() => cached);
-      })
-    );
-    return;
-  }
-
   // Network-first for external APIs & Drive images
   if (isExternalApi(url)) {
     event.respondWith(
@@ -79,7 +63,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin static assets: network-first for HTML/JS/CSS to ensure fresh updates, fallback to cache
+  // Same-origin static assets: network-first for fresh updates, fallback to cache
   if (url.origin === self.location.origin) {
     event.respondWith(
       fetch(req)

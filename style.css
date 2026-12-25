@@ -1176,6 +1176,202 @@ textarea { resize: vertical; }
   gap: 7px;
 }
 
+.btn-gold {
+  background: linear-gradient(135deg, #e5c65c, #c49b24);
+  color: #0b0c10;
+  border-color: rgba(212, 175, 55, 0.5);
+}
+.btn-gold:hover { filter: brightness(1.06); }
+
+/* Multi-quantity badges & stepper */
+.item-qty-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  font-size: 0.72rem;
+  font-weight: 800;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #e5c65c, #c49b24);
+  color: #0a0b0d;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.4);
+}
+.item-qty-summary {
+  font-size: 0.7rem;
+  color: var(--gold);
+  font-weight: 600;
+  margin-top: 2px;
+}
+.qty-stepper {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+.qty-stepper input[type="number"] {
+  border: none;
+  background: transparent;
+  text-align: center;
+  font-weight: 700;
+  padding: 9px 4px;
+  width: 100%;
+  box-shadow: none;
+}
+.qty-btn {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: var(--text);
+  background: var(--bg-hover);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.qty-btn:hover { background: rgba(255, 255, 255, 0.14); }
+.detail-qty-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+.detail-qty-box {
+  padding: 8px 6px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  text-align: center;
+}
+.detail-qty-box small { display: block; font-size: 0.68rem; color: var(--muted); }
+.detail-qty-box strong { font-size: 1.05rem; }
+
+/* Static 3/4 Mannequin, Selected Strip & 3-Button Bar */
+.mannequin-static-stage {
+  max-width: 460px;
+  aspect-ratio: 684 / 880;
+  background: #17181b;
+}
+.mannequin-static-stage canvas,
+.mannequin-static-stage img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.selected-strip-wrap {
+  padding: 10px 12px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+.strip-label {
+  font-size: 0.72rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.selected-strip {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+}
+.selected-strip::-webkit-scrollbar { display: none; }
+.strip-item {
+  width: 74px;
+  flex-shrink: 0;
+  text-align: center;
+}
+.strip-item img {
+  width: 74px;
+  height: 88px;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card-solid);
+}
+.strip-item span {
+  display: block;
+  font-size: 0.68rem;
+  font-weight: 600;
+  margin-top: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.strip-item small {
+  display: block;
+  font-size: 0.62rem;
+  color: var(--muted);
+}
+.mannequin-actions-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+@media (max-width: 440px) {
+  .mannequin-actions-3 { grid-template-columns: 1fr; }
+}
+
+/* Post-Wear Laundry Toggle List */
+.worn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.worn-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.worn-row img {
+  width: 48px;
+  height: 58px;
+  border-radius: 9px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+}
+.worn-info {
+  flex: 1;
+  min-width: 120px;
+}
+.worn-name { font-weight: 600; font-size: 0.88rem; }
+.worn-meta { font-size: 0.72rem; color: var(--muted); margin-top: 2px; }
+.worn-toggle {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-card-solid);
+}
+.worn-opt {
+  padding: 6px 11px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.worn-opt.active.clean {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.worn-opt.active.dirty {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
 .mannequin-stage {
   position: relative;
   width: 100%;

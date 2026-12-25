@@ -221,7 +221,7 @@
             <div class="segmented" id="ai-subtabs" role="tablist">
               <button class="seg-btn active" data-aitab="combo" type="button">Kombin Öner</button>
               <button class="seg-btn" data-aitab="shop" type="button">Uyum Puanla</button>
-              <button class="seg-btn" data-aitab="mannequin" type="button">3D Manken</button>
+              <button class="seg-btn" data-aitab="mannequin" type="button">Manken</button>
             </div>
             <div class="ai-status-line" id="ai-mode-indicator"></div>
           </div>
@@ -333,13 +333,13 @@
             <div id="shop-score-result" class="mt-16"></div>
           </div>
 
-          <!-- Sub-tab: 3D Transparent Mannequin -->
+          <!-- Sub-tab: Fixed 3/4 Perspective Mannequin + AI Studio Try-On -->
           <div class="ai-panel" id="ai-panel-mannequin">
             <article class="glass-card">
               <div class="card-head">
                 <div>
-                  <div class="eyebrow">360° Saydam Manken</div>
-                  <h2 class="card-title">3D Kombin Önizleme</h2>
+                  <div class="eyebrow">Sabit 3/4 Perspektif</div>
+                  <h2 class="card-title">Manken Kombin Önizleme</h2>
                 </div>
                 <span class="badge badge-gold" id="mq-height-badge">183 cm</span>
               </div>
@@ -349,29 +349,26 @@
                 <div class="mq-picker" id="mq-piece-picker"></div>
               </div>
 
-              <div class="mannequin-actions">
-                <button class="btn btn-sm btn-primary" id="btn-mq-render" type="button">Dokuları Yenile</button>
-                <button class="btn btn-sm btn-silver" id="btn-mq-ai-tryon" type="button">AI Foto-Manken</button>
-                <button class="btn btn-sm btn-ghost" id="btn-mq-save-drive" type="button">Drive'a Kaydet</button>
-                <button class="btn btn-sm btn-ghost" id="btn-mq-download" type="button">PNG İndir</button>
-              </div>
-
-              <div class="mannequin-stage mannequin-3d-stage mt-16" id="ai-mq-3d-wrap">
-                <div class="mq-3d-mount" id="ai-mq-3d-mount"></div>
-                <canvas id="ai-mannequin-canvas" width="900" height="1200" class="hidden"></canvas>
-                <img id="ai-mannequin-generated-img" class="hidden" alt="AI Üretilen Sanal Manken">
-                <div class="mq-hud" id="ai-mq-hud">
-                  <button type="button" class="hud-btn active" data-mqcam="spin" data-target="ai">↻ Dönüş</button>
-                  <button type="button" class="hud-btn" data-mqcam="front" data-target="ai">Ön</button>
-                  <button type="button" class="hud-btn" data-mqcam="side" data-target="ai">Yan</button>
-                  <button type="button" class="hud-btn" data-mqcam="back" data-target="ai">Arka</button>
-                </div>
+              <div class="mannequin-stage mannequin-static-stage mt-16" id="ai-mq-stage">
+                <canvas id="ai-mannequin-canvas" width="684" height="880"></canvas>
+                <img id="ai-mannequin-generated-img" class="hidden" alt="Gerçekçi AI Kombin Görseli">
                 <div class="mq-loading hidden" id="mq-loading">
                   <div class="spinner"></div>
-                  <span>Kumaş dokuları 3D forma giydiriliyor...</span>
+                  <span id="mq-loading-text">Önizleme hazırlanıyor...</span>
                 </div>
               </div>
-              <p class="hint mt-8" id="mq-caption">360° döndürmek için sürükleyin • Gerçek kıyafet fotoğraflarınızın kumaş dokusu saydam 3D erkek formuna yansıtılır.</p>
+
+              <div class="selected-strip-wrap mt-12">
+                <div class="strip-label">Seçili Parçalar</div>
+                <div class="selected-strip" id="ai-mq-selected-strip"></div>
+              </div>
+
+              <div class="mannequin-actions-3 mt-12">
+                <button class="btn btn-sm btn-silver" id="btn-mq-render" type="button">Anlık Önizleme</button>
+                <button class="btn btn-sm btn-gold" id="btn-mq-ai-tryon" type="button">✨ Gerçekçi AI ile Giydir</button>
+                <button class="btn btn-sm btn-primary" id="btn-mq-save-cal" type="button">Takvime Kaydet</button>
+              </div>
+              <p class="hint mt-8" id="mq-caption">Anlık Önizleme kumaş dokusunu anında yansıtır. Gerçekçi AI modu gömlek, pantolon ve gerçek ayakkabı fotoğrafınızı tek stüdyo çekiminde birleştirir.</p>
             </article>
           </div>
         </section>
@@ -597,7 +594,26 @@
                 <div class="swatches" id="item-color-swatches"></div>
               </div>
 
-              <div class="form-row-3">
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="item-status">Başlangıç / Ana Durum</label>
+                  <select id="item-status">
+                    <option value="Aktif">Temiz / Aktif</option>
+                    <option value="Kirlide">Kirlide</option>
+                    <option value="Eskiler">Eskiler</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="item-qty">Adet (Aynı parçadan)</label>
+                  <div class="qty-stepper">
+                    <button type="button" class="qty-btn" id="btn-qty-minus" aria-label="Azalt">−</button>
+                    <input type="number" id="item-qty" min="1" max="30" value="1">
+                    <button type="button" class="qty-btn" id="btn-qty-plus" aria-label="Artır">+</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-row-2">
                 <div class="form-group">
                   <label for="item-season">Mevsim</label>
                   <select id="item-season">
@@ -613,14 +629,6 @@
                     <option value="İş">İş</option>
                     <option value="Şık">Şık</option>
                     <option value="Spor">Spor</option>
-                  </select>
-                </div>
-                <div class="form-group">
-                  <label for="item-status">Durum</label>
-                  <select id="item-status">
-                    <option value="Aktif">Temiz / Aktif</option>
-                    <option value="Kirlide">Kirlide</option>
-                    <option value="Eskiler">Eskiler</option>
                   </select>
                 </div>
               </div>
@@ -703,55 +711,53 @@
     </div>
   </div>
 
-  <!-- ================= MODAL: MARK WORN ================= -->
+  <!-- ================= MODAL: POST-WEAR LAUNDRY STATUS ================= -->
   <div class="modal-backdrop hidden" id="modal-worn" role="dialog" aria-modal="true">
     <div class="modal-sheet">
       <div class="modal-handle"></div>
       <div class="modal-header">
-        <h3>Kombini "Giyildi" İşaretle</h3>
+        <h3>Giyilen parçaların durumu nedir?</h3>
         <button class="btn-close" data-close="modal-worn" type="button" aria-label="Kapat">×</button>
       </div>
       <div class="modal-body">
-        <p class="muted-small mb-12">Seçili parçaların giyilme sayısı <strong>+1 artacak</strong>. Yıkanması gerekenleri işaretleyerek doğrudan <strong>Kirlide</strong> durumuna alabilirsiniz.</p>
-        <div id="worn-items-checklist" class="checklist"></div>
+        <p class="muted-small mb-12">Her parçanın giyilme sayısı <strong>+1 artacak</strong>. Sadece <strong>Kirliye At</strong> seçtiklerinizin temiz adedi 1 azalır ve kirliye eklenir.</p>
+        <div id="worn-items-checklist" class="worn-list"></div>
       </div>
       <div class="modal-footer-btns sticky-footer">
         <button class="btn btn-ghost" data-close="modal-worn" type="button">İptal</button>
-        <button class="btn btn-primary" id="btn-confirm-worn" type="button">Onayla &amp; Kaydet</button>
+        <button class="btn btn-primary" id="btn-confirm-worn" type="button">Seçimleri Kaydet</button>
       </div>
     </div>
   </div>
 
-  <!-- ================= MODAL: 3D MANNEQUIN PREVIEW ================= -->
+  <!-- ================= MODAL: FIXED 3/4 MANNEQUIN PREVIEW ================= -->
   <div class="modal-backdrop hidden" id="modal-mannequin" role="dialog" aria-modal="true">
     <div class="modal-sheet modal-sheet-lg">
       <div class="modal-handle"></div>
       <div class="modal-header">
-        <h3 id="modal-mq-title">3D Saydam Manken (183 cm)</h3>
+        <h3 id="modal-mq-title">Kılık — Kombin Önizleme</h3>
         <button class="btn-close" data-close="modal-mannequin" type="button" aria-label="Kapat">×</button>
       </div>
       <div class="modal-body">
-        <div class="mannequin-actions mb-12">
-          <button class="btn btn-sm btn-silver" id="btn-modal-mq-ai" type="button">AI Foto-Manken</button>
-          <button class="btn btn-sm btn-primary" id="btn-modal-mq-save" type="button">Drive'a Kaydet</button>
-          <button class="btn btn-sm btn-ghost" id="btn-modal-mq-download" type="button">PNG İndir</button>
-        </div>
-        <div class="mannequin-stage mannequin-3d-stage" id="modal-mq-3d-wrap">
-          <div class="mq-3d-mount" id="modal-mq-3d-mount"></div>
-          <canvas id="modal-mannequin-canvas" width="900" height="1200" class="hidden"></canvas>
-          <img id="modal-mannequin-img" class="hidden" alt="AI Sanal Manken">
-          <div class="mq-hud" id="modal-mq-hud">
-            <button type="button" class="hud-btn active" data-mqcam="spin" data-target="modal">↻ Dönüş</button>
-            <button type="button" class="hud-btn" data-mqcam="front" data-target="modal">Ön</button>
-            <button type="button" class="hud-btn" data-mqcam="side" data-target="modal">Yan</button>
-            <button type="button" class="hud-btn" data-mqcam="back" data-target="modal">Arka</button>
-          </div>
+        <div class="mannequin-stage mannequin-static-stage" id="modal-mq-stage">
+          <canvas id="modal-mannequin-canvas" width="684" height="880"></canvas>
+          <img id="modal-mannequin-img" class="hidden" alt="Gerçekçi AI Kombin Görseli">
           <div class="mq-loading hidden" id="modal-mq-loading">
             <div class="spinner"></div>
-            <span>Kumaş dokuları 3D forma giydiriliyor...</span>
+            <span id="modal-mq-loading-text">Önizleme hazırlanıyor...</span>
           </div>
         </div>
-        <p class="hint mt-8">360° döndürmek için sürükleyin • Kıyafet yüzey desenleri gerçek fotoğraflarınızdan aktarılır.</p>
+
+        <div class="selected-strip-wrap mt-12">
+          <div class="strip-label">Seçili Parçalar</div>
+          <div class="selected-strip" id="modal-mq-selected-strip"></div>
+        </div>
+
+        <div class="mannequin-actions-3 mt-12">
+          <button class="btn btn-sm btn-silver" id="btn-modal-mq-instant" type="button">Anlık Önizleme</button>
+          <button class="btn btn-sm btn-gold" id="btn-modal-mq-ai" type="button">✨ Gerçekçi AI ile Giydir</button>
+          <button class="btn btn-sm btn-primary" id="btn-modal-mq-save" type="button">Takvime Kaydet</button>
+        </div>
       </div>
     </div>
   </div>
@@ -759,7 +765,6 @@
   <!-- Toast Stack -->
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
-  <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js" defer></script>
   <script src="./app.js" defer></script>
 </body>
 </html>
