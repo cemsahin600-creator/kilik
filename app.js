@@ -1,5 +1,5 @@
 /* ==========================================================================
-   KILIK — Akıllı Gardırop & Stil Asistanı (Vanilla JS PWA)
+   KILIK v2 — Akıllı Gardırop, Haftalık Kombin Planlayıcı & 3D Saydam Manken
    Relative paths only for GitHub Pages subpath hosting.
    ========================================================================== */
 (function () {
@@ -10,7 +10,8 @@
     ITEMS: 'kilik_items_v1',
     PLANS: 'kilik_plans_v1',
     SETTINGS: 'kilik_settings_v1',
-    WEATHER: 'kilik_weather_v1'
+    WEATHER: 'kilik_weather_v1',
+    DRAFT: 'kilik_item_draft_v2'
   };
 
   const CATEGORIES = {
@@ -80,21 +81,28 @@
     activeView: 'dashboard',
     wardrobeFilter: { status: 'aktif_hepsi', category: 'Tümü', season: '', style: '', search: '' },
     weekOffset: 0,
-    pendingItemImage: null, // { base64, mime, dataUrl }
-    pendingShopImage: null, // { base64, mime, dataUrl }
+    pendingItemImage: null,
+    pendingShopImage: null,
     selectedPlanItemIds: new Set(),
     selectedMqItemIds: new Set(),
+    rejectedCombosByPlan: {},
     activeWornPlanId: null,
     activeModalMqPlanId: null,
     activeModalMqItemIds: [],
+    activeModalMqTitle: '',
     lastAiCombo: null,
-    lastShopResult: null,
-    lastMqDataUrl: null,
-    lastModalMqDataUrl: null,
-    isGasConnected: false
+    isGasConnected: false,
+    isSyncing: false,
+    driveBase64Cache: new Map(), // driveFileId -> data:image/...;base64,...
+    uploadChain: Promise.resolve()
   };
 
-  /* ---------- Helper Utilities ---------- */
+  const mqInstances = {
+    ai: null,
+    modal: null
+  };
+
+  /* ---------- Helpers ---------- */
   function $(id) { return document.getElementById(id); }
 
   function escapeHtml(str) {
@@ -106,9 +114,7 @@
       .replace(/'/g, '&#39;');
   }
 
-  function todayIso() {
-    return toLocalIso(new Date());
-  }
+  function todayIso() { return toLocalIso(new Date()); }
 
   function toLocalIso(d) {
     const y = d.getFullYear();
@@ -128,33 +134,61 @@
     return toLocalIso(d);
   }
 
-  function daysSince(iso) {
-    if (!iso) return 999;
-    const diff = Date.now() - parseIso(iso).getTime();
-    return Math.max(0, Math.floor(diff / 86400000));
-  }
-
   function getMondayIso(offsetWeeks) {
     const now = new Date();
-    const day = now.getDay(); // 0=Sun..6=Sat
+    const day = now.getDay();
     const diffToMon = (day === 0 ? -6 : 1 - day) + offsetWeeks * 7;
-    const mon = new Date(now.getFullYear(), now.getMonth(), now.getDate() + diffToMon);
-    return toLocalIso(mon);
+    return toLocalIso(new Date(now.getFullYear(), now.getMonth(), now.getDate() + diffToMon));
   }
 
   function colorToHex(colorName) {
     if (!colorName) return '#646c7a';
     const clean = String(colorName).trim();
     if (/^#[0-9a-f]{3,6}$/i.test(clean)) return clean;
+    const lc = clean.toLowerCase();
     for (const [k, v] of Object.entries(COLOR_HEX)) {
-      if (clean.toLowerCase().includes(k.toLowerCase())) return v;
+      if (lc.includes(k.toLowerCase())) return v;
     }
+    if (lc.includes('kırmızı')) return '#6e2329';
+    if (lc.includes('yeşil')) return '#2d5041';
+    if (lc.includes('krem')) return '#e5dccb';
     return '#6b7280';
+  }
+
+  function hexToRgb(hex) {
+    const h = hex.replace('#', '');
+    const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h;
+    const n = parseInt(full, 16);
+    return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+  }
+
+  function nearestTurkishColor(r, g, b) {
+    let best = 'Gri';
+    let bestDist = Infinity;
+    for (const [name, hex] of Object.entries(COLOR_HEX)) {
+      const c = hexToRgb(hex);
+      const d = (r - c.r) ** 2 + (g - c.g) ** 2 + (b - c.b) ** 2;
+      if (d < bestDist) { bestDist = d; best = name; }
+    }
+    return best;
   }
 
   function isArchive(status) {
     const s = String(status || '').toLowerCase();
     return s === 'eskiler' || s === 'arşiv' || s === 'arsiv';
+  }
+
+  function extractDriveFileId(url) {
+    if (!url) return '';
+    const m1 = String(url).match(/[?&]id=([a-zA-Z0-9_-]{20,})/);
+    if (m1) return m1[1];
+    const m2 = String(url).match(/\/d\/([a-zA-Z0-9_-]{20,})/);
+    if (m2) return m2[1];
+    return '';
+  }
+
+  function generateId(prefix) {
+    return `${prefix}-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
   }
 
   function toast(msg, type) {
@@ -168,17 +202,21 @@
       el.style.opacity = '0';
       el.style.transition = 'opacity 0.25s ease';
       setTimeout(() => el.remove(), 260);
-    }, 3200);
+    }, 3400);
   }
 
-  function generateId(prefix) {
-    return `${prefix}-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 900 + 100)}`;
+  function isLikelyValidGeminiKey(key) {
+    return /^AIza[A-Za-z0-9_-]{20,}$/.test(String(key || '').trim());
   }
 
-  /* ---------- Stylized SVG Placeholder Generator (for Offline Demo) ---------- */
+  function getGeminiKey() {
+    return (state.settings.Gemini_API_Anahtari || '').trim();
+  }
+
+  /* ---------- Stylized SVG Placeholder Generator ---------- */
   function makeGarmentSvg(category, subCategory, colorName, label) {
     const hex = colorToHex(colorName);
-    const isLight = ['#f1f3f6', '#e7dfd0', '#c7b89c'].includes(hex.toLowerCase());
+    const isLight = ['#f1f3f6', '#e7dfd0', '#c7b89c', '#e5dccb'].includes(hex.toLowerCase());
     const stroke = isLight ? '#2c313c' : '#d8dce4';
     const hi = isLight ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.14)';
     let path = '';
@@ -194,11 +232,9 @@
       }
     } else if (category === 'Alt Giyim') {
       path = `<path d="M96 58 L192 58 L204 256 L158 256 L144 134 L130 256 L84 256 Z" fill="${hex}" stroke="${stroke}" stroke-width="3" stroke-linejoin="round"/>
-              <line x1="94" y1="78" x2="194" y2="78" stroke="${stroke}" stroke-width="2" stroke-opacity="0.6"/>
-              <line x1="144" y1="58" x2="144" y2="112" stroke="${stroke}" stroke-width="2" stroke-opacity="0.5"/>`;
+              <line x1="94" y1="78" x2="194" y2="78" stroke="${stroke}" stroke-width="2" stroke-opacity="0.6"/>`;
     } else if (category === 'Dış Giyim') {
       path = `<path d="M88 60 L122 48 L144 64 L166 48 L200 60 L242 98 L224 214 L196 210 L194 128 L192 260 L96 260 L94 128 L92 210 L64 214 L46 98 Z" fill="${hex}" stroke="${stroke}" stroke-width="3" stroke-linejoin="round"/>
-              <path d="M122 48 L144 132 L106 88 Z M166 48 L144 132 L182 88 Z" fill="${hi}" stroke="${stroke}" stroke-width="2.2"/>
               <line x1="144" y1="132" x2="144" y2="260" stroke="${stroke}" stroke-width="2.5"/>`;
     } else if (category === 'Ayakkabı') {
       path = `<path d="M52 178 C62 142 98 138 118 148 L156 168 L220 176 C236 180 242 196 236 208 L52 208 Z" fill="${hex}" stroke="${stroke}" stroke-width="3" stroke-linejoin="round"/>
@@ -206,21 +242,13 @@
     } else {
       path = `<circle cx="144" cy="152" r="56" fill="${hex}" stroke="${stroke}" stroke-width="3.5"/>
               <circle cx="144" cy="152" r="42" fill="none" stroke="${stroke}" stroke-width="1.5" stroke-opacity="0.6"/>
-              <rect x="128" y="64" width="32" height="36" rx="4" fill="${hex}" stroke="${stroke}" stroke-width="2.5"/>
-              <rect x="128" y="204" width="32" height="36" rx="4" fill="${hex}" stroke="${stroke}" stroke-width="2.5"/>
               <line x1="144" y1="152" x2="144" y2="124" stroke="${stroke}" stroke-width="3" stroke-linecap="round"/>
               <line x1="144" y1="152" x2="168" y2="160" stroke="${stroke}" stroke-width="2.5" stroke-linecap="round"/>`;
     }
 
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 288 340">
-      <defs>
-        <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stop-color="#191c22"/>
-          <stop offset="100%" stop-color="#0d0e12"/>
-        </linearGradient>
-      </defs>
+      <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#191c22"/><stop offset="100%" stop-color="#0d0e12"/></linearGradient></defs>
       <rect width="288" height="340" fill="url(#bg)"/>
-      <circle cx="144" cy="156" r="102" fill="rgba(255,255,255,0.03)"/>
       ${path}
       <text x="144" y="308" text-anchor="middle" fill="#c7ccd6" font-family="sans-serif" font-size="13" font-weight="600">${escapeHtml((label || subCategory || '').slice(0, 22))}</text>
       <text x="144" y="325" text-anchor="middle" fill="#7c8494" font-family="sans-serif" font-size="10">${escapeHtml(colorName || '')}</text>
@@ -233,91 +261,80 @@
     return makeGarmentSvg(item.Kategori, item.Alt_Kategori, item.Renk, item['Adı']);
   }
 
-  /* ---------- Demo Seed ---------- */
+  /* ---------- Demo Seed (no price/purchase date focus) ---------- */
   function buildDemoData() {
     const today = todayIso();
     const items = [
-      { ID: 'KLK-D01', 'Adı': 'Siyah Merino Boğazlı Kazak', Kategori: 'Üst Giyim', Alt_Kategori: 'Kazak', Renk: 'Siyah', Mevsim: 'Kış', Tarz: 'Şık', Durum: 'Aktif', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 1450, Alinma_Tarihi: addDays(today, -120), Giyilme_Sayisi: 14, Notlar: 'Slim fit, sıcak tutar', AI_Etiketleri: 'minimalist, yün, şık, kış' },
-      { ID: 'KLK-D02', 'Adı': 'Beyaz Oxford Düğmeli Gömlek', Kategori: 'Üst Giyim', Alt_Kategori: 'Gömlek', Renk: 'Beyaz', Mevsim: 'Mevsimlik', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 1190, Alinma_Tarihi: addDays(today, -80), Giyilme_Sayisi: 11, Notlar: 'Ceket altı ve tek başına uygun', AI_Etiketleri: 'klasik, iş, pamuk, nefes-alır' },
-      { ID: 'KLK-D03', 'Adı': 'Antrasit Kaşe Blazer Ceket', Kategori: 'Dış Giyim', Alt_Kategori: 'Ceket', Renk: 'Antrasit', Mevsim: 'Kış', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 3890, Alinma_Tarihi: addDays(today, -60), Giyilme_Sayisi: 9, Notlar: '183 cm için ideal uzunluk', AI_Etiketleri: 'janti, toplantı, yün-karışım, antrasit' },
-      { ID: 'KLK-D04', 'Adı': 'Lacivert Kumaş Pantolon', Kategori: 'Alt Giyim', Alt_Kategori: 'Kumaş Pantolon', Renk: 'Lacivert', Mevsim: 'Mevsimlik', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 1650, Alinma_Tarihi: addDays(today, -70), Giyilme_Sayisi: 12, Notlar: 'Regular tapered kesim', AI_Etiketleri: 'smart-casual, ofis, lacivert' },
-      { ID: 'KLK-D05', 'Adı': 'Koyu Kot Pantolon (Selvedge)', Kategori: 'Alt Giyim', Alt_Kategori: 'Kot Pantolon', Renk: 'Lacivert', Mevsim: 'Mevsimlik', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 1850, Alinma_Tarihi: addDays(today, -150), Giyilme_Sayisi: 19, Notlar: 'Günlük kurtarıcı', AI_Etiketleri: 'denim, dayanıklı, casual' },
-      { ID: 'KLK-D06', 'Adı': 'Gri Kapüşonlu Sweatshirt', Kategori: 'Üst Giyim', Alt_Kategori: 'Sweatshirt', Renk: 'Gri', Mevsim: 'Kış', Tarz: 'Spor', Durum: 'Kirlide', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 980, Alinma_Tarihi: addDays(today, -40), Giyilme_Sayisi: 7, Notlar: 'Kalın 3 iplik şardonlu', AI_Etiketleri: 'rahat, spor, hafta-sonu' },
-      { ID: 'KLK-D07', 'Adı': 'Siyah Şişme Mont', Kategori: 'Dış Giyim', Alt_Kategori: 'Mont', Renk: 'Siyah', Mevsim: 'Kış', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 3250, Alinma_Tarihi: addDays(today, -45), Giyilme_Sayisi: 10, Notlar: 'Su itici kumaş', AI_Etiketleri: 'yağmur, soğuk, dış-giyim' },
-      { ID: 'KLK-D08', 'Adı': 'Beyaz Deri Minimal Sneaker', Kategori: 'Ayakkabı', Alt_Kategori: 'Sneaker', Renk: 'Beyaz', Mevsim: 'Mevsimlik', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 2790, Alinma_Tarihi: addDays(today, -95), Giyilme_Sayisi: 16, Notlar: 'Her kombinle uyumlu', AI_Etiketleri: 'minimal, sneaker, deri' },
-      { ID: 'KLK-D09', 'Adı': 'Siyah Chelsea Deri Bot', Kategori: 'Ayakkabı', Alt_Kategori: 'Bot', Renk: 'Siyah', Mevsim: 'Kış', Tarz: 'Şık', Durum: 'Aktif', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 3490, Alinma_Tarihi: addDays(today, -50), Giyilme_Sayisi: 8, Notlar: 'Takım ve kotla uyumlu', AI_Etiketleri: 'deri, şık, kışlık-bot' },
-      { ID: 'KLK-D10', 'Adı': 'Gümüş Kasa Deri Kayış Saat', Kategori: 'Aksesuar', Alt_Kategori: 'Saat', Renk: 'Siyah', Mevsim: 'Mevsimlik', Tarz: 'Şık', Durum: 'Aktif', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 4600, Alinma_Tarihi: addDays(today, -200), Giyilme_Sayisi: 22, Notlar: 'Otomatik mekanizma', AI_Etiketleri: 'saat, gümüş, klasik' },
-      { ID: 'KLK-D11', 'Adı': 'Bordo Desenli Hırka', Kategori: 'Üst Giyim', Alt_Kategori: 'Hırka', Renk: 'Bordo', Mevsim: 'Kış', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 890, Alinma_Tarihi: addDays(today, -145), Giyilme_Sayisi: 0, Notlar: 'Uzun süredir giyilmedi', AI_Etiketleri: 'vintage, örgü' },
-      { ID: 'KLK-D12', 'Adı': 'Bej Ketensi Şort', Kategori: 'Alt Giyim', Alt_Kategori: 'Şort', Renk: 'Bej', Mevsim: 'Yaz', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Kaynak_Link: '', Fiyat: 720, Alinma_Tarihi: addDays(today, -165), Giyilme_Sayisi: 0, Notlar: 'Yaz sonundan beri dolapta', AI_Etiketleri: 'keten, yazlık' }
+      { ID: 'KLK-D01', 'Adı': 'Siyah Merino Kazak', Kategori: 'Üst Giyim', Alt_Kategori: 'Kazak', Renk: 'Siyah', Mevsim: 'Kış', Tarz: 'Şık', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 14, Notlar: 'Slim fit, sıcak tutar', AI_Etiketleri: 'kış, şık, akşam' },
+      { ID: 'KLK-D02', 'Adı': 'Beyaz Oxford Gömlek', Kategori: 'Üst Giyim', Alt_Kategori: 'Gömlek', Renk: 'Beyaz', Mevsim: 'Mevsimlik', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 11, Notlar: 'Ceket altı ve tek başına', AI_Etiketleri: 'iş, toplantı, klasik' },
+      { ID: 'KLK-D03', 'Adı': 'Antrasit Blazer Ceket', Kategori: 'Dış Giyim', Alt_Kategori: 'Ceket', Renk: 'Antrasit', Mevsim: 'Kış', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 9, Notlar: '183 cm ideal kalıp', AI_Etiketleri: 'toplantı, janti, dış-giyim' },
+      { ID: 'KLK-D04', 'Adı': 'Lacivert Kumaş Pantolon', Kategori: 'Alt Giyim', Alt_Kategori: 'Kumaş Pantolon', Renk: 'Lacivert', Mevsim: 'Mevsimlik', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 12, Notlar: 'Regular tapered kesim', AI_Etiketleri: 'ofis, şık' },
+      { ID: 'KLK-D05', 'Adı': 'Koyu Kot Pantolon', Kategori: 'Alt Giyim', Alt_Kategori: 'Kot Pantolon', Renk: 'Lacivert', Mevsim: 'Mevsimlik', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 19, Notlar: 'Günlük kurtarıcı', AI_Etiketleri: 'denim, günlük' },
+      { ID: 'KLK-D06', 'Adı': 'Gri Kapüşonlu Sweatshirt', Kategori: 'Üst Giyim', Alt_Kategori: 'Sweatshirt', Renk: 'Gri', Mevsim: 'Kış', Tarz: 'Spor', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 7, Notlar: 'Kalın şardonlu', AI_Etiketleri: 'spor, hafta-sonu' },
+      { ID: 'KLK-D07', 'Adı': 'Siyah Şişme Mont', Kategori: 'Dış Giyim', Alt_Kategori: 'Mont', Renk: 'Siyah', Mevsim: 'Kış', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 10, Notlar: 'Su itici kumaş', AI_Etiketleri: 'yağmurlu, soğuk' },
+      { ID: 'KLK-D08', 'Adı': 'Beyaz Deri Sneaker', Kategori: 'Ayakkabı', Alt_Kategori: 'Sneaker', Renk: 'Beyaz', Mevsim: 'Mevsimlik', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 16, Notlar: 'Minimal deri', AI_Etiketleri: 'günlük, rahat' },
+      { ID: 'KLK-D09', 'Adı': 'Siyah Chelsea Bot', Kategori: 'Ayakkabı', Alt_Kategori: 'Bot', Renk: 'Siyah', Mevsim: 'Kış', Tarz: 'Şık', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 8, Notlar: 'Yağmur ve soğuk için', AI_Etiketleri: 'kış, şık, yağmurlu' },
+      { ID: 'KLK-D10', 'Adı': 'Gümüş Kasa Saat', Kategori: 'Aksesuar', Alt_Kategori: 'Saat', Renk: 'Siyah', Mevsim: 'Mevsimlik', Tarz: 'Şık', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 22, Notlar: 'Otomatik', AI_Etiketleri: 'aksesuar, şık' },
+      { ID: 'KLK-D11', 'Adı': 'Bordo Desenli Hırka', Kategori: 'Üst Giyim', Alt_Kategori: 'Hırka', Renk: 'Bordo', Mevsim: 'Kış', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 0, Notlar: '', AI_Etiketleri: 'örgü, günlük' },
+      { ID: 'KLK-D12', 'Adı': 'Haki Çizgili Gömlek', Kategori: 'Üst Giyim', Alt_Kategori: 'Gömlek', Renk: 'Haki', Mevsim: 'Mevsimlik', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 3, Notlar: '', AI_Etiketleri: 'rahat, günlük' }
     ];
-
-    const tomorrow = addDays(today, 1);
-    const plans = [
-      {
+    return {
+      items,
+      plans: [{
         Plan_ID: 'PLN-D01',
         Tarih: today,
         Gun_Adi: TR_DAYS[parseIso(today).getDay()],
         Zaman_Dilimi: 'Ana Kombin',
-        Etkinlik_Adi: 'Günlük Ofis & Şehir',
+        Etkinlik_Adi: 'Günlük Kombin',
         Kiyafet_ID_Listesi: ['KLK-D03', 'KLK-D01', 'KLK-D04', 'KLK-D09', 'KLK-D10'],
-        AI_Manken_Gorsel_URL: '',
-        Hava_Durumu_Notu: 'Serin',
-        Giyildi_Mi: false
-      },
-      {
-        Plan_ID: 'PLN-D02',
-        Tarih: tomorrow,
-        Gun_Adi: TR_DAYS[parseIso(tomorrow).getDay()],
-        Zaman_Dilimi: 'Ek Etkinlik-Toplantı',
-        Etkinlik_Adi: '19:30 Akşam Yemeği',
-        Kiyafet_ID_Listesi: ['KLK-D03', 'KLK-D02', 'KLK-D05', 'KLK-D09', 'KLK-D10'],
         AI_Manken_Gorsel_URL: '',
         Hava_Durumu_Notu: '',
         Giyildi_Mi: false
-      }
-    ];
-
-    return { items, plans };
+      }]
+    };
   }
 
   /* ---------- Persistence & Theme ---------- */
   function loadLocal() {
     try {
       const savedSet = localStorage.getItem(STORAGE_KEYS.SETTINGS);
-      if (savedSet) {
-        state.settings = Object.assign({}, state.settings, JSON.parse(savedSet));
-      }
+      if (savedSet) state.settings = Object.assign({}, state.settings, JSON.parse(savedSet));
       const savedItems = localStorage.getItem(STORAGE_KEYS.ITEMS);
       const savedPlans = localStorage.getItem(STORAGE_KEYS.PLANS);
       if (savedItems) {
         state.items = JSON.parse(savedItems);
         state.plans = savedPlans ? JSON.parse(savedPlans) : [];
-      } else {
+      } else if (!state.settings.gasUrl) {
         const demo = buildDemoData();
         state.items = demo.items;
         state.plans = demo.plans;
         saveLocal();
       }
       const savedWeather = localStorage.getItem(STORAGE_KEYS.WEATHER);
-      if (savedWeather) {
-        state.weather = JSON.parse(savedWeather);
-      }
+      if (savedWeather) state.weather = JSON.parse(savedWeather);
     } catch (err) {
-      const demo = buildDemoData();
-      state.items = demo.items;
-      state.plans = demo.plans;
+      if (!state.settings.gasUrl) {
+        const demo = buildDemoData();
+        state.items = demo.items;
+        state.plans = demo.plans;
+      }
     }
-    state.isGasConnected = Boolean(state.settings.gasUrl && state.settings.gasUrl.startsWith('http'));
     applyTheme(state.settings.Tema);
   }
 
   function saveLocal() {
     try {
-      localStorage.setItem(STORAGE_KEYS.ITEMS, JSON.stringify(state.items));
+      // Never persist huge raw Base64 dataURLs to localStorage when Drive backend is active
+      const sanitizedItems = state.settings.gasUrl
+        ? state.items.map((it) => (String(it.Gorsel_URL || '').startsWith('data:image/jpeg;base64,') && String(it.Gorsel_URL).length > 50000
+          ? { ...it, Gorsel_URL: '' }
+          : it))
+        : state.items;
+      localStorage.setItem(STORAGE_KEYS.ITEMS, JSON.stringify(sanitizedItems));
       localStorage.setItem(STORAGE_KEYS.PLANS, JSON.stringify(state.plans));
       localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(state.settings));
     } catch (err) {
-      toast('Yerel depolama doldu! Eski görselleri temizlemeyi veya Drive kullanmayı deneyin.', 'err');
+      toast('Yerel önbellek doldu; Drive bağlantısı üzerinden çalışmaya devam ediliyor.', 'err');
     }
   }
 
@@ -328,20 +345,39 @@
     if (meta) meta.setAttribute('content', isLight ? '#F3F4F6' : '#0A0B0D');
   }
 
-  function updateSyncBadges(connected, labelText) {
+  function updateSyncBadges(connected, labelText, syncing) {
     const sb = $('sidebar-sync-badge');
     const tb = $('topbar-sync-btn');
     const cb = $('settings-conn-badge');
-    const lbl = labelText || (connected ? 'Drive Bağlı' : 'Yerel Demo');
+    const lbl = labelText || (syncing ? 'Eşitleniyor...' : (connected ? 'Drive Bağlı' : 'Yerel Demo'));
     [sb, tb].forEach((el) => {
       if (!el) return;
-      el.classList.toggle('connected', connected);
+      el.classList.toggle('connected', connected && !syncing);
+      el.classList.toggle('syncing', Boolean(syncing));
       const sp = el.querySelector('.sync-label');
-      if (sp) sp.textContent = el === tb ? (connected ? 'Drive' : 'Demo') : lbl;
+      if (sp) sp.textContent = el === tb ? (syncing ? 'Eşitl...' : (connected ? 'Drive' : 'Demo')) : lbl;
     });
     if (cb) {
-      cb.textContent = connected ? 'Drive Bağlı' : 'Demo Modu';
-      cb.className = 'badge ' + (connected ? 'badge-ok' : 'badge-warn');
+      cb.textContent = lbl;
+      cb.className = 'badge ' + (syncing ? 'badge-gold' : (connected ? 'badge-ok' : 'badge-warn'));
+    }
+  }
+
+  function updateGeminiKeyHint() {
+    const key = getGeminiKey();
+    const badge = $('gemini-key-badge');
+    const hint = $('gemini-key-hint');
+    if (!key) {
+      if (badge) { badge.textContent = 'Girilmedi'; badge.className = 'badge badge-warn'; }
+      if (hint) hint.innerHTML = 'Ücretsiz anahtar: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" class="text-link">aistudio.google.com/apikey</a> (her zaman <code>AIzaSy...</code> ile başlar).';
+      return;
+    }
+    if (isLikelyValidGeminiKey(key)) {
+      if (badge) { badge.textContent = 'Format Uygun'; badge.className = 'badge badge-ok'; }
+      if (hint) hint.innerHTML = 'Anahtar formatı doğru görünüyor. Doğrulamak için <strong>API Test Et</strong> butonuna basın.';
+    } else {
+      if (badge) { badge.textContent = 'Geçersiz Format'; badge.className = 'badge badge-danger'; }
+      if (hint) hint.innerHTML = '⚠ Bu anahtar <code>AIzaSy...</code> ile başlamıyor (Google AI Studio anahtarı değil). <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" class="text-link">AI Studio’dan</a> yeni anahtar alın.';
     }
   }
 
@@ -368,8 +404,15 @@
     return res.json();
   }
 
+  function queueDriveTask(taskFn) {
+    state.uploadChain = state.uploadChain.then(taskFn).catch(() => {});
+    return state.uploadChain;
+  }
+
   async function pullFromDrive(silent) {
     if (!state.settings.gasUrl) return;
+    state.isSyncing = true;
+    updateSyncBadges(false, 'Eşitleniyor...', true);
     try {
       const data = await gasGet({ action: 'getAll' });
       if (!data.ok) throw new Error(data.error || 'Bilinmeyen hata');
@@ -384,19 +427,67 @@
         }
       }
       state.isGasConnected = true;
+      state.isSyncing = false;
       applyTheme(state.settings.Tema);
       saveLocal();
-      updateSyncBadges(true);
+      updateSyncBadges(true, 'Drive Bağlı', false);
       renderAll();
       if (!silent) toast('Google Drive verileri eşitlendi.', 'ok');
     } catch (err) {
       state.isGasConnected = false;
-      updateSyncBadges(false, 'Bağlantı Hatası');
+      state.isSyncing = false;
+      updateSyncBadges(false, 'Bağlantı Hatası', false);
       if (!silent) toast('Drive eşitlenemedi: ' + err.message, 'err');
     }
   }
 
-  /* ---------- Weather (Open-Meteo, No API Key) ---------- */
+  async function resolveCorsSafeImages(items) {
+    const result = {};
+    const needDriveIds = [];
+
+    items.forEach((p) => {
+      const url = p.Gorsel_URL || '';
+      if (!url) {
+        result[p.ID] = makeGarmentSvg(p.Kategori, p.Alt_Kategori, p.Renk, p['Adı']);
+        return;
+      }
+      if (url.startsWith('data:')) {
+        result[p.ID] = url;
+        return;
+      }
+      const fid = extractDriveFileId(url);
+      if (fid) {
+        if (state.driveBase64Cache.has(fid)) {
+          result[p.ID] = state.driveBase64Cache.get(fid);
+        } else {
+          needDriveIds.push({ itemId: p.ID, fileId: fid });
+        }
+      } else {
+        result[p.ID] = url;
+      }
+    });
+
+    if (needDriveIds.length && state.settings.gasUrl) {
+      try {
+        const uniq = [...new Set(needDriveIds.map((x) => x.fileId))];
+        const res = await gasGet({ action: 'getImagesBase64', ids: uniq.join(',') });
+        if (res && res.ok && res.images) {
+          Object.entries(res.images).forEach(([fid, dataUrl]) => {
+            state.driveBase64Cache.set(fid, dataUrl);
+          });
+        }
+      } catch (ignore) {}
+      needDriveIds.forEach(({ itemId, fileId }) => {
+        if (state.driveBase64Cache.has(fileId)) {
+          result[itemId] = state.driveBase64Cache.get(fileId);
+        }
+      });
+    }
+
+    return result;
+  }
+
+  /* ---------- Weather (Open-Meteo) ---------- */
   async function geocodeCity(cityRaw) {
     const query = String(cityRaw || 'İstanbul').split('/')[0].trim();
     const res = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=1&language=tr&format=json`);
@@ -431,33 +522,27 @@
       }
       state.weather = {
         updatedAt: now,
-        current: data.current ? {
-          temp: Math.round(data.current.temperature_2m),
-          code: data.current.weather_code
-        } : null,
+        current: data.current ? { temp: Math.round(data.current.temperature_2m), code: data.current.weather_code } : null,
         daily: dailyMap
       };
       localStorage.setItem(STORAGE_KEYS.WEATHER, JSON.stringify(state.weather));
-    } catch (err) {
-      // Offline / error fallback quietly preserves cached weather
-    }
+    } catch (ignore) {}
     renderWeatherUI();
     if (state.activeView === 'calendar') renderCalendar();
   }
 
   function getWeatherTip(temp) {
     if (temp == null) return 'Kombin önerileri güncel sıcaklığa göre optimize edilir.';
-    if (temp <= 8) return 'Hava oldukça soğuk: Kaşe ceket/mont, yün kazak ve bot tercih edin.';
-    if (temp <= 15) return 'Serin bir gün: Katmanlı giyim (kazak/gömlek + blazer veya hafif mont) ideal.';
-    if (temp <= 22) return 'Ilık ve konforlu: Gömlek veya mevsimlik üst giyim yeterli olur.';
-    return 'Sıcak hava: Nefes alan açık renk tişört/gömlek ve rahat ayakkabıları seçin.';
+    if (temp <= 8) return 'Hava soğuk: Kalın kazak, ceket/mont ve kapalı ayakkabı tercih edin.';
+    if (temp <= 15) return 'Serin gün: Uzun kollu gömlek veya kazak ile katmanlı kombin ideal.';
+    if (temp <= 22) return 'Ilık hava: Mevsimlik gömlek veya sweatshirt yeterli olur.';
+    return 'Sıcak hava: Nefes alan açık renk gömlek veya tişört tercih edin.';
   }
 
   function renderWeatherUI() {
     const cur = state.weather && state.weather.current;
     const todayW = state.weather && state.weather.daily && state.weather.daily[todayIso()];
     const wInfo = cur ? (WMO_MAP[cur.code] || { icon: '☁', text: 'Bulutlu' }) : { icon: '☁', text: 'Önbellek yok' };
-
     const pillText = cur ? `${wInfo.icon} ${cur.temp}°C` : '— °C';
     if ($('sidebar-weather-pill')) $('sidebar-weather-pill').textContent = pillText;
     if ($('topbar-weather-pill')) $('topbar-weather-pill').textContent = pillText;
@@ -466,61 +551,116 @@
     if ($('dash-weather-icon')) $('dash-weather-icon').textContent = wInfo.icon;
     if ($('dash-weather-desc')) $('dash-weather-desc').textContent = wInfo.text;
     if ($('dash-weather-range')) {
-      $('dash-weather-range').textContent = todayW
-        ? `Yüksek ${todayW.max}° / Düşük ${todayW.min}°`
-        : 'İnternet bağlantısı bekleniyor';
+      $('dash-weather-range').textContent = todayW ? `Yüksek ${todayW.max}° / Düşük ${todayW.min}°` : 'Hava verisi bekleniyor';
     }
-    if ($('dash-weather-tip')) {
-      $('dash-weather-tip').textContent = getWeatherTip(cur ? cur.temp : null);
+    if ($('dash-weather-tip')) $('dash-weather-tip').textContent = getWeatherTip(cur ? cur.temp : null);
+  }
+
+  /* ---------- Low-RAM Camera & Image Compression Pipeline ---------- */
+  async function compressImageFile(file) {
+    const maxSide = 800;
+    let bitmap = null;
+    let objUrl = null;
+    let canvas = null;
+    try {
+      let srcW, srcH, drawSource;
+      if (window.createImageBitmap) {
+        try {
+          bitmap = await createImageBitmap(file, { resizeWidth: maxSide, resizeQuality: 'medium' });
+        } catch (e) {
+          bitmap = await createImageBitmap(file);
+        }
+        srcW = bitmap.width;
+        srcH = bitmap.height;
+        drawSource = bitmap;
+      } else {
+        objUrl = URL.createObjectURL(file);
+        const img = await new Promise((resolve, reject) => {
+          const im = new Image();
+          im.onload = () => resolve(im);
+          im.onerror = () => reject(new Error('Görsel okunamadı.'));
+          im.src = objUrl;
+        });
+        srcW = img.naturalWidth || img.width;
+        srcH = img.naturalHeight || img.height;
+        drawSource = img;
+      }
+
+      let w = srcW;
+      let h = srcH;
+      if (w > maxSide || h > maxSide) {
+        if (w >= h) { h = Math.round((h * maxSide) / w); w = maxSide; }
+        else { w = Math.round((w * maxSide) / h); h = maxSide; }
+      }
+
+      canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, w);
+      canvas.height = Math.max(1, h);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(drawSource, 0, 0, canvas.width, canvas.height);
+
+      // Extract dominant color from center 40% crop (avoids background)
+      const cx = Math.floor(canvas.width * 0.3);
+      const cy = Math.floor(canvas.height * 0.3);
+      const cw = Math.max(1, Math.floor(canvas.width * 0.4));
+      const ch = Math.max(1, Math.floor(canvas.height * 0.4));
+      let detectedColor = '';
+      try {
+        const px = ctx.getImageData(cx, cy, cw, ch).data;
+        let sr = 0, sg = 0, sb = 0, cnt = 0;
+        for (let i = 0; i < px.length; i += 16) {
+          sr += px[i]; sg += px[i + 1]; sb += px[i + 2]; cnt++;
+        }
+        if (cnt > 0) {
+          detectedColor = nearestTurkishColor(sr / cnt, sg / cnt, sb / cnt);
+        }
+      } catch (ignore) {}
+
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.74);
+      const base64 = dataUrl.split(',')[1];
+      const kb = Math.round((base64.length * 0.75) / 1024);
+      return { dataUrl, base64, mime: 'image/jpeg', kb, w: canvas.width, h: canvas.height, detectedColor };
+    } finally {
+      if (bitmap && bitmap.close) { try { bitmap.close(); } catch (ignore) {} }
+      if (objUrl) { try { URL.revokeObjectURL(objUrl); } catch (ignore) {} }
+      if (canvas) { canvas.width = 0; canvas.height = 0; }
     }
   }
 
-  /* ---------- Image Compression Pipeline ---------- */
-  function compressImageFile(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const img = new Image();
-        img.onload = () => {
-          const maxSide = 900;
-          let w = img.width;
-          let h = img.height;
-          if (w > maxSide || h > maxSide) {
-            if (w >= h) { h = Math.round((h * maxSide) / w); w = maxSide; }
-            else { w = Math.round((w * maxSide) / h); h = maxSide; }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = w;
-          canvas.height = h;
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, w, h);
-          const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
-          const base64 = dataUrl.split(',')[1];
-          const kb = Math.round((base64.length * 0.75) / 1024);
-          resolve({ dataUrl, base64, mime: 'image/jpeg', kb, w, h });
-        };
-        img.onerror = () => reject(new Error('Görsel okunamadı.'));
-        img.src = reader.result;
-      };
-      reader.onerror = () => reject(new Error('Dosya okunamadı.'));
-      reader.readAsDataURL(file);
-    });
+  /* ---------- Draft Persistence for Android Tab Recovery ---------- */
+  function saveItemDraft() {
+    try {
+      sessionStorage.setItem(STORAGE_KEYS.DRAFT, JSON.stringify({
+        name: $('item-name').value,
+        cat: $('item-category').value,
+        sub: $('item-subcategory').value,
+        color: $('item-color').value,
+        season: $('item-season').value,
+        style: $('item-style').value,
+        status: $('item-status').value,
+        tags: $('item-ai-tags').value,
+        notes: $('item-notes').value
+      }));
+    } catch (ignore) {}
+  }
+
+  function clearItemDraft() {
+    try { sessionStorage.removeItem(STORAGE_KEYS.DRAFT); } catch (ignore) {}
   }
 
   /* ---------- Gemini API Helpers ---------- */
-  function getGeminiKey() {
-    return (state.settings.Gemini_API_Anahtari || '').trim();
-  }
-
   async function callGemini(parts, expectJson) {
     const key = getGeminiKey();
     if (!key) throw new Error('Gemini API anahtarı girilmemiş.');
+    if (!isLikelyValidGeminiKey(key)) {
+      throw new Error('Geçersiz Gemini API anahtarı formatı (AIzaSy... ile başlamalı).');
+    }
     const model = state.settings.geminiModel || 'gemini-2.5-flash';
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
     const body = {
       contents: [{ role: 'user', parts }],
       generationConfig: {
-        temperature: 0.45,
+        temperature: 0.4,
         ...(expectJson ? { responseMimeType: 'application/json' } : {})
       }
     };
@@ -541,62 +681,147 @@
     return text;
   }
 
-  /* ---------- Local Smart Fallback Engines ---------- */
-  function generateLocalCombo(promptText, dateIso) {
+  /* ---------- Smart Weekly Rotation Engine ---------- */
+  function isRainyCode(code) {
+    return [51, 53, 55, 61, 63, 65, 80, 81, 82, 95].includes(Number(code));
+  }
+
+  function pickOutfitForDay({ dateIso, occasionText, usedTopIds, usedBottomHistory, sameDayIds, excludedSignatures }) {
     const clean = state.items.filter((x) => x.Durum === 'Aktif');
-    if (!clean.length) return { title: 'Temiz Parça Yok', itemIds: [], reason: 'Dolabınızda aktif ve temiz kıyafet bulunamadı.' };
+    if (!clean.length) return { title: 'Temiz Parça Yok', itemIds: [], reason: 'Aktif ve temiz kıyafet bulunamadı.', eventName: 'Günlük Kombin' };
 
-    const p = String(promptText || '').toLowerCase();
     const w = state.weather && state.weather.daily && state.weather.daily[dateIso];
-    const temp = w ? Math.round((w.max + w.min) / 2) : (state.weather?.current?.temp ?? 15);
-    const wantFormal = /toplant|iş|ofis|müşteri|şık|yemek|davet|janti/.test(p);
+    const temp = w ? Math.round((w.max + w.min) / 2) : (state.weather?.current?.temp ?? 12);
+    const rainy = w ? isRainyCode(w.code) : false;
+    const p = String(occasionText || '').toLowerCase();
+    const wantFormal = /toplant|iş|ofis|müşteri|şık|yemek|davet|janti|akşam/.test(p);
     const wantSport = /spor|rahat|yürüyüş|kahve|hafta sonu|jogger/.test(p);
+    const dow = parseIso(dateIso).getDay();
+    const isWeekend = dow === 0 || dow === 6;
 
-    const pickBest = (cat) => {
-      const pool = clean.filter((i) => i.Kategori === cat);
-      if (!pool.length) return null;
-      pool.sort((a, b) => {
-        let sa = 0, sb = 0;
-        if (wantFormal) {
-          if (a.Tarz === 'İş' || a.Tarz === 'Şık') sa += 4;
-          if (b.Tarz === 'İş' || b.Tarz === 'Şık') sb += 4;
-        } else if (wantSport) {
-          if (a.Tarz === 'Spor' || a.Tarz === 'Günlük') sa += 4;
-          if (b.Tarz === 'Spor' || b.Tarz === 'Günlük') sb += 4;
-        }
-        if (temp <= 14) {
-          if (a.Mevsim === 'Kış') sa += 3;
-          if (b.Mevsim === 'Kış') sb += 3;
-        } else if (temp >= 23) {
-          if (a.Mevsim === 'Yaz') sa += 3;
-          if (b.Mevsim === 'Yaz') sb += 3;
-        }
-        // Slight preference for matching mentioned colors
-        Object.keys(COLOR_HEX).forEach((c) => {
-          if (p.includes(c.toLowerCase())) {
-            if ((a.Renk || '').toLowerCase().includes(c.toLowerCase())) sa += 5;
-            if ((b.Renk || '').toLowerCase().includes(c.toLowerCase())) sb += 5;
-          }
-        });
-        return sb - sa;
+    const topUsedSet = new Set(usedTopIds || []);
+    const bottomHist = Array.isArray(usedBottomHistory) ? usedBottomHistory : [];
+    const sameSet = new Set(sameDayIds || []);
+    const exclSet = new Set(excludedSignatures || []);
+
+    const scoreItem = (item) => {
+      let s = 0;
+      const tags = String(item.AI_Etiketleri || '').toLowerCase();
+      const notes = String(item.Notlar || '').toLowerCase();
+      const name = String(item['Adı'] || '').toLowerCase();
+
+      // Temperature matching
+      if (temp <= 11) {
+        if (item.Mevsim === 'Kış') s += 10;
+        else if (item.Mevsim === 'Mevsimlik') s += 5;
+        else s -= 12;
+        if (/kısa kollu|şort/.test(tags + ' ' + notes + ' ' + name)) s -= 15;
+      } else if (temp <= 19) {
+        if (item.Mevsim === 'Mevsimlik') s += 9;
+        else if (item.Mevsim === 'Kış') s += 4;
+        else s -= 2;
+      } else {
+        if (item.Mevsim === 'Yaz') s += 10;
+        else if (item.Mevsim === 'Mevsimlik') s += 5;
+        else s -= 10;
+      }
+
+      if (rainy && /yağmur|su itici|bot|mont/.test(tags + ' ' + notes + ' ' + name)) s += 6;
+
+      // Occasion / Style
+      if (wantFormal) {
+        if (item.Tarz === 'İş' || item.Tarz === 'Şık') s += 8;
+        if (/toplant|ofis|şık/.test(tags)) s += 4;
+      } else if (wantSport || isWeekend) {
+        if (item.Tarz === 'Spor' || item.Tarz === 'Günlük') s += 6;
+      } else {
+        if (item.Tarz === 'Günlük' || item.Tarz === 'İş') s += 4;
+      }
+
+      // Color keyword in prompt
+      Object.keys(COLOR_HEX).forEach((c) => {
+        if (p.includes(c.toLowerCase()) && String(item.Renk || '').toLowerCase().includes(c.toLowerCase())) s += 10;
       });
-      return pool[0];
+
+      // Rotation / Anti-repetition
+      if (sameSet.has(item.ID)) s -= 60;
+      if (item.Kategori === 'Üst Giyim' && topUsedSet.has(item.ID)) s -= 45;
+      if (item.Kategori === 'Alt Giyim') {
+        const lastIdx = bottomHist.lastIndexOf(item.ID);
+        if (lastIdx === bottomHist.length - 1 && bottomHist.length > 0) s -= 40; // never same pants two days in a row
+        else if (lastIdx !== -1) s -= 10 * (bottomHist.length - lastIdx <= 2 ? 2 : 1);
+      }
+
+      // Prefer less-worn garments slightly for wardrobe balance
+      s += Math.max(0, 6 - Number(item.Giyilme_Sayisi || 0) * 0.25);
+
+      return s;
     };
 
-    const chosen = [
-      pickBest('Üst Giyim'),
-      pickBest('Alt Giyim'),
-      temp <= 19 || wantFormal ? pickBest('Dış Giyim') : null,
-      pickBest('Ayakkabı'),
-      pickBest('Aksesuar')
-    ].filter(Boolean);
+    const sortedByCat = (cat) => clean.filter((i) => i.Kategori === cat).sort((a, b) => scoreItem(b) - scoreItem(a));
+    const tops = sortedByCat('Üst Giyim');
+    const bottoms = sortedByCat('Alt Giyim');
+    const outers = temp <= 18 || wantFormal ? sortedByCat('Dış Giyim') : [];
+    const shoes = sortedByCat('Ayakkabı');
+    const accs = sortedByCat('Aksesuar');
+
+    const neutralize = (c) => ['siyah', 'beyaz', 'antrasit', 'gri', 'lacivert', 'bej', 'ekru', 'krem'].some((n) => String(c || '').toLowerCase().includes(n));
+
+    let bestCombo = null;
+    let bestComboScore = -9999;
+
+    const maxT = Math.min(tops.length, 8);
+    const maxB = Math.min(bottoms.length, 6);
+    for (let ti = 0; ti < Math.max(1, maxT); ti++) {
+      for (let bi = 0; bi < Math.max(1, maxB); bi++) {
+        const chosen = [];
+        if (tops[ti]) chosen.push(tops[ti]);
+        if (bottoms[bi]) chosen.push(bottoms[bi]);
+        if (outers[0]) chosen.push(outers[0]);
+        if (shoes[0]) chosen.push(shoes[0]);
+        if (accs[0]) chosen.push(accs[0]);
+        if (!chosen.length) continue;
+
+        const sig = chosen.map((x) => x.ID).sort().join('|');
+        if (exclSet.has(sig)) continue;
+
+        let sc = (tops[ti] ? scoreItem(tops[ti]) : 0) + (bottoms[bi] ? scoreItem(bottoms[bi]) : 0);
+        // Color harmony bonus
+        if (tops[ti] && bottoms[bi]) {
+          if (neutralize(tops[ti].Renk) || neutralize(bottoms[bi].Renk)) sc += 5;
+          if (String(tops[ti].Renk).toLowerCase() === String(bottoms[bi].Renk).toLowerCase() && !String(tops[ti].Renk).toLowerCase().includes('siyah')) sc -= 4;
+        }
+        // Small tie-break jitter for variety
+        sc += Math.random() * 1.6;
+
+        if (sc > bestComboScore) {
+          bestComboScore = sc;
+          bestCombo = chosen;
+        }
+      }
+    }
+
+    if (!bestCombo) {
+      bestCombo = [tops[0], bottoms[0], outers[0], shoes[0], accs[0]].filter(Boolean);
+    }
 
     return {
-      title: wantFormal ? 'Janti İş & Etkinlik Kombini' : (wantSport ? 'Rahat Spor-Şık Kombin' : 'Günün Dengeli Kombini'),
-      itemIds: chosen.map((x) => x.ID),
-      reason: `Yerel akıllı motor (${temp}°C ve ${wantFormal ? 'şık/iş' : (wantSport ? 'spor/günlük' : 'dengeli')} tercihiniz için ${chosen.length} aktif & temiz parça eşleştirildi). Gemini API anahtarı ekleyerek çok daha derin stil yorumları alabilirsiniz.`,
-      eventName: wantFormal ? 'İş / Akşam Kombini' : 'Günlük Kombin'
+      title: wantFormal ? 'Şık İş & Etkinlik Kombini' : (isWeekend ? 'Hafta Sonu Rahat Kombin' : 'Günün Dengeli Kombini'),
+      eventName: wantFormal ? 'İş / Toplantı Kombini' : (isWeekend ? 'Hafta Sonu' : 'Günlük Kombin'),
+      itemIds: bestCombo.map((x) => x.ID),
+      reason: `${temp}°C${rainy ? ' (yağışlı)' : ''} hava ve haftalık rotasyon dikkate alınarak ${bestCombo.length} aktif & temiz parça seçildi.`
     };
+  }
+
+  function generateLocalCombo(promptText, dateIso) {
+    return pickOutfitForDay({
+      dateIso: dateIso || todayIso(),
+      occasionText: promptText || '',
+      usedTopIds: [],
+      usedBottomHistory: [],
+      sameDayIds: [],
+      excludedSignatures: []
+    });
   }
 
   function scoreShoppingLocal(candidate) {
@@ -609,33 +834,518 @@
       if (i.Kategori === candidate.Kategori) return false;
       const styleOk = i.Tarz === candidate.Tarz || i.Tarz === 'Günlük' || candidate.Tarz === 'Günlük';
       const ic = String(i.Renk || '').toLowerCase();
-      const colorOk = isNeutral || neutrals.some((n) => ic.includes(n));
-      return styleOk && colorOk;
+      return styleOk && (isNeutral || neutrals.some((n) => ic.includes(n)));
     });
 
     const dupCount = active.filter((i) => i.Kategori === candidate.Kategori && String(i.Renk || '').toLowerCase() === candColor).length;
-    let score = 62 + (isNeutral ? 16 : 6) + Math.min(18, matched.length * 3) - dupCount * 12;
-    score = Math.max(25, Math.min(97, Math.round(score)));
+    const score = Math.max(25, Math.min(97, Math.round(62 + (isNeutral ? 16 : 6) + Math.min(18, matched.length * 3) - dupCount * 12)));
     const combos = Math.max(1, Math.min(matched.length + 1, 8));
-
     return {
       score,
       verdict: score >= 82 ? 'Kesinlikle Alınabilir' : (score >= 65 ? 'İyi Uyum — Düşünülebilir' : 'Tekrar / Uyum Riski'),
       combos,
       matchedIds: matched.slice(0, 6).map((x) => x.ID),
       summary: `Bu parça dolabındaki ${matched.slice(0, 3).map((x) => x['Adı']).join(', ') || 'mevcut parçalar'} ile yaklaşık ${combos} farklı kombin çıkarır.`,
-      advice: dupCount > 0
-        ? `Dolabınızda aynı kategori ve renkte ${dupCount} benzer parça zaten var; farklı bir ton daha çok çeşitlilik sağlar.`
-        : `${candidate.Renk || 'Bu ton'}, mevcut ${candidate.Tarz.toLowerCase()} ağırlıklı gardırobunuzla zahmetsizce eşleşiyor.`
+      advice: dupCount > 0 ? `Aynı kategori ve renkte ${dupCount} benzer parça zaten dolabınızda var.` : `${candidate.Renk || 'Bu renk'}, mevcut dolabınızla zahmetsizce eşleşiyor.`
     };
   }
 
-  /* ---------- Views & Navigation ---------- */
+  /* ---------- 3D Transparent Mannequin Engine (Three.js + Real Fabric Texture) ---------- */
+  function buildFabricTexture(imgEl, fallbackHex, category) {
+    const size = 512;
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext('2d');
+
+    ctx.fillStyle = fallbackHex || '#3a3f4a';
+    ctx.fillRect(0, 0, size, size);
+
+    if (imgEl && (imgEl.naturalWidth || imgEl.width) > 0) {
+      const iw = imgEl.naturalWidth || imgEl.width;
+      const ih = imgEl.naturalHeight || imgEl.height;
+      // Crop center 46% fabric core to avoid hangers/walls/backgrounds
+      const cropScale = category === 'Alt Giyim' ? 0.36 : 0.44;
+      const sw = Math.max(10, Math.floor(iw * cropScale));
+      const sh = Math.max(10, Math.floor(ih * cropScale));
+      const sx = Math.floor((iw - sw) / 2);
+      const sy = Math.floor((ih - sh) / 2);
+
+      // Seamless 2x2 mirrored tile
+      const half = size / 2;
+      const drawTile = (dx, dy, flipX, flipY) => {
+        ctx.save();
+        ctx.translate(dx + (flipX ? half : 0), dy + (flipY ? half : 0));
+        ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+        ctx.drawImage(imgEl, sx, sy, sw, sh, 0, 0, half, half);
+        ctx.restore();
+      };
+      drawTile(0, 0, false, false);
+      drawTile(half, 0, true, false);
+      drawTile(0, half, false, true);
+      drawTile(half, half, true, true);
+    }
+
+    // Subtle woven fabric micro-grain overlay
+    ctx.fillStyle = 'rgba(255,255,255,0.028)';
+    for (let y = 0; y < size; y += 6) ctx.fillRect(0, y, size, 1);
+    ctx.fillStyle = 'rgba(0,0,0,0.035)';
+    for (let x = 0; x < size; x += 6) ctx.fillRect(x, 0, 1, size);
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(category === 'Üst Giyim' ? 1.4 : 1.15, category === 'Alt Giyim' ? 1.9 : 1.25);
+    if (tex.colorSpace !== undefined && THREE.SRGBColorSpace) {
+      tex.colorSpace = THREE.SRGBColorSpace;
+    }
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  function loadImgElement(src) {
+    return new Promise((resolve) => {
+      if (!src) return resolve(null);
+      const img = new Image();
+      if (!src.startsWith('data:')) img.crossOrigin = 'anonymous';
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+  }
+
+  class Mannequin3D {
+    constructor(mountEl) {
+      this.mount = mountEl;
+      this.width = Math.max(260, mountEl.clientWidth || 360);
+      this.height = Math.max(340, mountEl.clientHeight || 480);
+      this.scene = new THREE.Scene();
+      this.camera = new THREE.PerspectiveCamera(34, this.width / this.height, 0.1, 40);
+      this.camera.position.set(0, 1.05, 4.15);
+
+      this.renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: true,
+        preserveDrawingBuffer: true
+      });
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      this.renderer.setSize(this.width, this.height);
+      if (THREE.SRGBColorSpace) this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      this.renderer.toneMappingExposure = 1.18;
+
+      mountEl.innerHTML = '';
+      mountEl.appendChild(this.renderer.domElement);
+
+      this.root = new THREE.Group();
+      this.root.position.y = -0.92;
+      this.scene.add(this.root);
+
+      this.garmentGroup = new THREE.Group();
+      this.root.add(this.garmentGroup);
+
+      this.autoSpin = true;
+      this.targetRotY = 0;
+      this.dragging = false;
+      this.lastX = 0;
+      this.activeTextures = [];
+
+      this._setupLights();
+      this._buildPedestal();
+      this._buildTransparentBody();
+      this._bindOrbit();
+      this._startLoop();
+    }
+
+    _setupLights() {
+      this.scene.add(new THREE.HemisphereLight(0xf3f6ff, 0x1d2028, 1.1));
+      const key = new THREE.DirectionalLight(0xffffff, 1.85);
+      key.position.set(2.4, 3.6, 3.2);
+      this.scene.add(key);
+
+      const fill = new THREE.DirectionalLight(0xbfc8dc, 0.9);
+      fill.position.set(-2.6, 1.8, 1.8);
+      this.scene.add(fill);
+
+      const rim = new THREE.DirectionalLight(0xd4af37, 1.15);
+      rim.position.set(0, 2.5, -3.2);
+      this.scene.add(rim);
+    }
+
+    _buildPedestal() {
+      const discGeo = new THREE.CylinderGeometry(0.62, 0.68, 0.045, 48);
+      const discMat = new THREE.MeshStandardMaterial({
+        color: 0x151820,
+        metalness: 0.72,
+        roughness: 0.28
+      });
+      const disc = new THREE.Mesh(discGeo, discMat);
+      disc.position.y = -0.025;
+      this.root.add(disc);
+
+      const ringGeo = new THREE.TorusGeometry(0.61, 0.008, 12, 64);
+      const ringMat = new THREE.MeshBasicMaterial({ color: 0xd4af37, transparent: true, opacity: 0.7 });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = 0.002;
+      this.root.add(ring);
+    }
+
+    _buildTransparentBody() {
+      const glassMat = new THREE.MeshPhysicalMaterial({
+        color: 0xcbd5e8,
+        transparent: true,
+        opacity: 0.26,
+        roughness: 0.16,
+        metalness: 0.08,
+        reflectivity: 0.9,
+        depthWrite: false
+      });
+
+      const bodyGroup = new THREE.Group();
+
+      // Head
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.112, 28, 28), glassMat);
+      head.scale.set(0.88, 1.12, 0.94);
+      head.position.set(0, 1.72, 0);
+      bodyGroup.add(head);
+
+      // Neck
+      const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.064, 0.13, 20), glassMat);
+      neck.position.set(0, 1.56, 0);
+      bodyGroup.add(neck);
+
+      // Sculpted torso profile (Lathe)
+      const pts = [
+        new THREE.Vector2(0.01, 0.88),
+        new THREE.Vector2(0.165, 0.90),
+        new THREE.Vector2(0.175, 1.00),
+        new THREE.Vector2(0.148, 1.14),
+        new THREE.Vector2(0.185, 1.32),
+        new THREE.Vector2(0.218, 1.46),
+        new THREE.Vector2(0.14, 1.52),
+        new THREE.Vector2(0.062, 1.53)
+      ];
+      const torsoGeo = new THREE.LatheGeometry(pts, 36);
+      const torso = new THREE.Mesh(torsoGeo, glassMat);
+      torso.scale.set(1.06, 1, 0.68);
+      bodyGroup.add(torso);
+
+      // Shoulders + Arms
+      [-1, 1].forEach((side) => {
+        const sh = new THREE.Mesh(new THREE.SphereGeometry(0.072, 18, 18), glassMat);
+        sh.position.set(side * 0.245, 1.45, 0);
+        bodyGroup.add(sh);
+
+        const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.054, 0.036, 0.56, 18), glassMat);
+        arm.position.set(side * 0.285, 1.17, 0.01);
+        arm.rotation.z = side * 0.11;
+        bodyGroup.add(arm);
+
+        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.088, 0.052, 0.84, 22), glassMat);
+        leg.position.set(side * 0.105, 0.46, 0);
+        bodyGroup.add(leg);
+
+        const foot = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.06, 0.22), glassMat);
+        foot.position.set(side * 0.105, 0.03, 0.055);
+        bodyGroup.add(foot);
+      });
+
+      this.root.add(bodyGroup);
+    }
+
+    _clearGarments() {
+      while (this.garmentGroup.children.length) {
+        const obj = this.garmentGroup.children.pop();
+        if (obj.geometry) obj.geometry.dispose();
+        if (obj.material) {
+          if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+          else obj.material.dispose();
+        }
+      }
+      this.activeTextures.forEach((t) => t.dispose());
+      this.activeTextures = [];
+    }
+
+    async setOutfit(items, corsSafeImgMap) {
+      this._clearGarments();
+      const top = items.find((p) => p.Kategori === 'Üst Giyim');
+      const outer = items.find((p) => p.Kategori === 'Dış Giyim');
+      const bottom = items.find((p) => p.Kategori === 'Alt Giyim');
+      const shoe = items.find((p) => p.Kategori === 'Ayakkabı');
+      const acc = items.find((p) => p.Kategori === 'Aksesuar');
+
+      const makeMat = async (item, roughnessVal) => {
+        const hex = colorToHex(item.Renk);
+        const src = (corsSafeImgMap && corsSafeImgMap[item.ID]) || itemImage(item);
+        const img = await loadImgElement(src);
+        const tex = buildFabricTexture(img, hex, item.Kategori);
+        this.activeTextures.push(tex);
+        return new THREE.MeshStandardMaterial({
+          map: tex,
+          roughness: roughnessVal || 0.78,
+          metalness: 0.06,
+          side: THREE.DoubleSide
+        });
+      };
+
+      // TOP GARMENT (Shirt / Sweater / T-shirt / Sweatshirt)
+      if (top) {
+        const mat = await makeMat(top, 0.8);
+        const isShortSleeve = /tişört|kısa kol/i.test((top.Alt_Kategori || '') + ' ' + (top.AI_Etiketleri || '') + ' ' + (top.Notlar || ''));
+        const isShirt = (top.Alt_Kategori || '').includes('Gömlek');
+
+        const pts = [
+          new THREE.Vector2(0.18, 0.88),
+          new THREE.Vector2(0.175, 1.00),
+          new THREE.Vector2(0.165, 1.16),
+          new THREE.Vector2(0.205, 1.34),
+          new THREE.Vector2(0.236, 1.47),
+          new THREE.Vector2(0.115, 1.52)
+        ];
+        const tGeo = new THREE.LatheGeometry(pts, 40);
+        const tMesh = new THREE.Mesh(tGeo, mat);
+        tMesh.scale.set(1.07, 1, 0.71);
+        this.garmentGroup.add(tMesh);
+
+        // Collar ring for shirts / sweaters
+        const collarGeo = new THREE.CylinderGeometry(isShirt ? 0.088 : 0.082, isShirt ? 0.105 : 0.095, isShirt ? 0.065 : 0.04, 28, 1, true);
+        const collar = new THREE.Mesh(collarGeo, mat);
+        collar.position.set(0, 1.52, 0);
+        this.garmentGroup.add(collar);
+
+        // Placket accent for shirts
+        if (isShirt) {
+          const placket = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.58, 0.015), mat);
+          placket.position.set(0, 1.20, 0.145);
+          this.garmentGroup.add(placket);
+        }
+
+        // Sleeves
+        [-1, 1].forEach((side) => {
+          const sLen = isShortSleeve ? 0.24 : 0.50;
+          const sY = isShortSleeve ? 1.34 : 1.21;
+          const sGeo = new THREE.CylinderGeometry(0.068, isShortSleeve ? 0.060 : 0.048, sLen, 22);
+          const sleeve = new THREE.Mesh(sGeo, mat);
+          sleeve.position.set(side * (isShortSleeve ? 0.27 : 0.285), sY, 0.005);
+          sleeve.rotation.z = side * 0.13;
+          this.garmentGroup.add(sleeve);
+        });
+      }
+
+      // OUTERWEAR (Open-front Jacket / Coat shell so shirt remains visible!)
+      if (outer) {
+        const mat = await makeMat(outer, 0.76);
+        const pts = [
+          new THREE.Vector2(0.198, 0.80),
+          new THREE.Vector2(0.20, 1.02),
+          new THREE.Vector2(0.192, 1.18),
+          new THREE.Vector2(0.228, 1.35),
+          new THREE.Vector2(0.256, 1.48),
+          new THREE.Vector2(0.13, 1.53)
+        ];
+        // Open front arc (leave front chest visible)
+        const oGeo = new THREE.LatheGeometry(pts, 40, 0.42, Math.PI * 2 - 0.84);
+        const oMesh = new THREE.Mesh(oGeo, mat);
+        oMesh.scale.set(1.09, 1, 0.74);
+        this.garmentGroup.add(oMesh);
+
+        [-1, 1].forEach((side) => {
+          const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.076, 0.056, 0.54, 22), mat);
+          sleeve.position.set(side * 0.30, 1.20, 0.005);
+          sleeve.rotation.z = side * 0.13;
+          this.garmentGroup.add(sleeve);
+        });
+      }
+
+      // BOTTOM GARMENT (Trousers / Jogger / Jeans / Shorts)
+      if (bottom) {
+        const mat = await makeMat(bottom, 0.84);
+        const isShorts = (bottom.Alt_Kategori || '').includes('Şort');
+        const waist = new THREE.Mesh(new THREE.CylinderGeometry(0.195, 0.205, 0.18, 32), mat);
+        waist.scale.set(1.06, 1, 0.74);
+        waist.position.set(0, 0.86, 0);
+        this.garmentGroup.add(waist);
+
+        const legLen = isShorts ? 0.36 : 0.74;
+        const legY = isShorts ? 0.64 : 0.45;
+        const ankleR = (bottom.Alt_Kategori || '').includes('Jogger') ? 0.056 : 0.068;
+        [-1, 1].forEach((side) => {
+          const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.104, isShorts ? 0.088 : ankleR, legLen, 26), mat);
+          leg.position.set(side * 0.105, legY, 0);
+          this.garmentGroup.add(leg);
+        });
+      }
+
+      // SHOES
+      if (shoe) {
+        const mat = await makeMat(shoe, 0.55);
+        const isBoot = (shoe.Alt_Kategori || '').includes('Bot');
+        [-1, 1].forEach((side) => {
+          const base = new THREE.Mesh(new THREE.BoxGeometry(0.102, isBoot ? 0.12 : 0.072, 0.24), mat);
+          base.position.set(side * 0.105, isBoot ? 0.065 : 0.038, 0.055);
+          this.garmentGroup.add(base);
+        });
+      }
+
+      // ACCESSORY (Watch / Belt subtle accent)
+      if (acc) {
+        const accMat = new THREE.MeshStandardMaterial({ color: 0xd4af37, metalness: 0.85, roughness: 0.25 });
+        const band = new THREE.Mesh(new THREE.TorusGeometry(0.052, 0.009, 10, 24), accMat);
+        band.rotation.x = Math.PI / 2;
+        band.position.set(-0.31, 0.96, 0.01);
+        this.garmentGroup.add(band);
+      }
+    }
+
+    setCameraPreset(mode) {
+      if (mode === 'spin') {
+        this.autoSpin = true;
+        return;
+      }
+      this.autoSpin = false;
+      if (mode === 'front') this.targetRotY = 0;
+      else if (mode === 'side') this.targetRotY = Math.PI / 2;
+      else if (mode === 'back') this.targetRotY = Math.PI;
+    }
+
+    _bindOrbit() {
+      const dom = this.renderer.domElement;
+      const start = (x) => { this.dragging = true; this.autoSpin = false; this.lastX = x; };
+      const move = (x) => {
+        if (!this.dragging) return;
+        const dx = x - this.lastX;
+        this.lastX = x;
+        this.root.rotation.y += dx * 0.012;
+        this.targetRotY = this.root.rotation.y;
+      };
+      const end = () => { this.dragging = false; };
+
+      dom.addEventListener('pointerdown', (e) => start(e.clientX));
+      window.addEventListener('pointermove', (e) => move(e.clientX));
+      window.addEventListener('pointerup', end);
+      dom.addEventListener('touchstart', (e) => { if (e.touches[0]) start(e.touches[0].clientX); }, { passive: true });
+      dom.addEventListener('touchmove', (e) => { if (e.touches[0]) move(e.touches[0].clientX); }, { passive: true });
+      dom.addEventListener('touchend', end);
+    }
+
+    _startLoop() {
+      const tick = () => {
+        if (!this.mount.isConnected) {
+          this.raf = requestAnimationFrame(tick);
+          return;
+        }
+        const w = this.mount.clientWidth;
+        const h = this.mount.clientHeight;
+        if (w > 10 && h > 10 && (w !== this.width || h !== this.height)) {
+          this.width = w;
+          this.height = h;
+          this.camera.aspect = w / h;
+          this.camera.updateProjectionMatrix();
+          this.renderer.setSize(w, h);
+        }
+        if (this.autoSpin && !this.dragging) {
+          this.root.rotation.y += 0.007;
+          this.targetRotY = this.root.rotation.y;
+        } else if (!this.dragging) {
+          this.root.rotation.y += (this.targetRotY - this.root.rotation.y) * 0.1;
+        }
+        this.renderer.render(this.scene, this.camera);
+        this.raf = requestAnimationFrame(tick);
+      };
+      this.raf = requestAnimationFrame(tick);
+    }
+
+    snapshotPng() {
+      this.renderer.render(this.scene, this.camera);
+      return this.renderer.domElement.toDataURL('image/png');
+    }
+  }
+
+  function smartAutoSelectMannequinIds() {
+    const actives = state.items.filter((i) => !isArchive(i.Durum));
+    const picks = [];
+    ['Üst Giyim', 'Alt Giyim', 'Dış Giyim', 'Ayakkabı', 'Aksesuar'].forEach((cat) => {
+      const cleanOne = actives.find((i) => i.Kategori === cat && i.Durum === 'Aktif') || actives.find((i) => i.Kategori === cat);
+      if (cleanOne) picks.push(cleanOne.ID);
+    });
+    return picks;
+  }
+
+  async function render2dFallbackCanvas(canvas, items, corsSafeImgMap, titleText) {
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width;
+    const H = canvas.height;
+    ctx.fillStyle = '#0d0f14';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#d4af37';
+    ctx.font = '600 22px sans-serif';
+    ctx.fillText('KILIK ATELIER • 3D YEDEK PANOSU', 54, 72);
+    ctx.fillStyle = '#f5f6f8';
+    ctx.font = '700 32px Georgia, serif';
+    ctx.fillText((titleText || 'Kombin').slice(0, 30), 54, 118);
+
+    for (let i = 0; i < Math.min(items.length, 4); i++) {
+      const p = items[i];
+      const y = 160 + i * 240;
+      const src = (corsSafeImgMap && corsSafeImgMap[p.ID]) || itemImage(p);
+      const img = await loadImgElement(src);
+      ctx.fillStyle = 'rgba(255,255,255,0.06)';
+      ctx.beginPath(); ctx.roundRect(54, y, W - 108, 210, 18); ctx.fill();
+      if (img) ctx.drawImage(img, 76, y + 20, 140, 170);
+      ctx.fillStyle = '#f5f6f8';
+      ctx.font = '600 26px sans-serif';
+      ctx.fillText(p['Adı'], 240, y + 84);
+      ctx.fillStyle = '#8b92a1';
+      ctx.font = '500 20px sans-serif';
+      ctx.fillText(`${p.Kategori} • ${p.Renk}`, 240, y + 124);
+    }
+    return canvas.toDataURL('image/png');
+  }
+
+  async function renderMannequinStage(targetKey, itemIds, titleText) {
+    const isModal = targetKey === 'modal';
+    const mount = $(isModal ? 'modal-mq-3d-mount' : 'ai-mq-3d-mount');
+    const canvas2d = $(isModal ? 'modal-mannequin-canvas' : 'ai-mannequin-canvas');
+    const aiImg = $(isModal ? 'modal-mannequin-img' : 'ai-mannequin-generated-img');
+    const loading = $(isModal ? 'modal-mq-loading' : 'mq-loading');
+    const hud = $(isModal ? 'modal-mq-hud' : 'ai-mq-hud');
+
+    if (!mount) return;
+    aiImg.classList.add('hidden');
+    loading.classList.remove('hidden');
+
+    const pcs = (itemIds || []).map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
+    const imgMap = await resolveCorsSafeImages(pcs);
+
+    try {
+      if (window.THREE && window.THREE.WebGLRenderer) {
+        canvas2d.classList.add('hidden');
+        mount.classList.remove('hidden');
+        if (hud) hud.classList.remove('hidden');
+        if (!mqInstances[targetKey]) {
+          mqInstances[targetKey] = new Mannequin3D(mount);
+        }
+        await mqInstances[targetKey].setOutfit(pcs, imgMap);
+      } else {
+        throw new Error('Three.js yüklenemedi');
+      }
+    } catch (err) {
+      mount.classList.add('hidden');
+      if (hud) hud.classList.add('hidden');
+      canvas2d.classList.remove('hidden');
+      await render2dFallbackCanvas(canvas2d, pcs, imgMap, titleText);
+    } finally {
+      loading.classList.add('hidden');
+    }
+  }
+
+  /* ---------- Views & Rendering ---------- */
   const VIEW_TITLES = {
     dashboard: 'Gardırop Özeti',
     wardrobe: 'Dolabım',
     calendar: 'Haftalık Takvim',
-    ai: 'Stil AI Asistanı',
+    ai: 'Stil AI & 3D',
     settings: 'Ayarlar'
   };
 
@@ -644,10 +1354,7 @@
     document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
     const target = $('view-' + viewName);
     if (target) target.classList.add('active');
-
-    document.querySelectorAll('.nav-btn, .bnav-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.view === viewName);
-    });
+    document.querySelectorAll('.nav-btn, .bnav-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === viewName));
     if ($('topbar-subtitle')) $('topbar-subtitle').textContent = VIEW_TITLES[viewName] || 'Kılık';
     const fab = $('fab-add-item');
     if (fab) fab.classList.toggle('hidden', viewName !== 'wardrobe');
@@ -659,7 +1366,6 @@
     if (viewName === 'settings') renderSettings();
   }
 
-  /* ---------- Render All ---------- */
   function renderAll() {
     renderWeatherUI();
     renderDashboard();
@@ -667,30 +1373,35 @@
     renderCalendar();
     renderAiView();
     renderSettings();
-    updateSyncBadges(state.isGasConnected);
+    updateSyncBadges(state.isGasConnected, undefined, state.isSyncing);
+    updateGeminiKeyHint();
   }
 
-  /* ---------- Render: Dashboard ---------- */
   function renderDashboard() {
     const activeAll = state.items.filter((i) => !isArchive(i.Durum));
     const cleanCount = state.items.filter((i) => i.Durum === 'Aktif').length;
     const dirtyCount = state.items.filter((i) => i.Durum === 'Kirlide').length;
     const archiveCount = state.items.filter((i) => isArchive(i.Durum)).length;
 
-    // Today's Outfit Card
+    const monIso = getMondayIso(0);
+    const sunIso = addDays(monIso, 6);
+    const weekPlannedCount = state.plans.filter((p) => p.Tarih >= monIso && p.Tarih <= sunIso).length;
+
     const today = todayIso();
     const todayD = parseIso(today);
-    if ($('dash-today-date')) {
-      $('dash-today-date').textContent = `${todayD.getDate()} ${TR_MONTHS[todayD.getMonth()]} ${TR_DAYS[todayD.getDay()]}`;
-    }
+    if ($('dash-today-date')) $('dash-today-date').textContent = `${todayD.getDate()} ${TR_MONTHS[todayD.getMonth()]} ${TR_DAYS[todayD.getDay()]}`;
+
     const todayPlans = state.plans.filter((p) => p.Tarih === today);
     const todayBox = $('dash-today-outfit');
     if (todayBox) {
       if (!todayPlans.length) {
         todayBox.innerHTML = `<p class="muted-small mb-12">Bugün için henüz kombin planlanmadı.</p>
-          <button class="btn btn-sm btn-silver" type="button" id="dash-quick-plan">+ Bugüne Kombin Planla</button>`;
-        const qBtn = $('dash-quick-plan');
-        if (qBtn) qBtn.onclick = () => openPlanModal({ date: today, slot: 'Ana Kombin' });
+          <div class="btn-group">
+            <button class="btn btn-sm btn-primary" type="button" id="dash-quick-fill">✨ Haftayı Doldur</button>
+            <button class="btn btn-sm btn-silver" type="button" id="dash-quick-plan">+ Bugüne Seç</button>
+          </div>`;
+        if ($('dash-quick-fill')) $('dash-quick-fill').onclick = () => { switchView('calendar'); fillEntireWeek(); };
+        if ($('dash-quick-plan')) $('dash-quick-plan').onclick = () => openPlanModal({ date: today, slot: 'Ana Kombin' });
       } else {
         const plan = todayPlans[0];
         const pcs = (plan.Kiyafet_ID_Listesi || []).map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
@@ -700,7 +1411,7 @@
             ${pcs.map((p) => `<div class="today-thumb"><img src="${itemImage(p)}" alt="${escapeHtml(p['Adı'])}"><span>${escapeHtml(p['Adı'])}</span></div>`).join('')}
           </div>
           <div class="btn-group mt-16">
-            <button class="btn btn-sm btn-silver" type="button" id="dash-today-mq">Manken Üzerinde Gör</button>
+            <button class="btn btn-sm btn-silver" type="button" id="dash-today-mq">3D Manken Gör</button>
             ${!plan.Giyildi_Mi ? `<button class="btn btn-sm btn-primary" type="button" id="dash-today-worn">Giyildi ✓</button>` : ''}
           </div>`;
         if ($('dash-today-mq')) $('dash-today-mq').onclick = () => openMannequinModal(plan.Plan_ID, pcs.map((x) => x.ID), plan.Etkinlik_Adi || 'Bugünün Kılığı');
@@ -708,18 +1419,16 @@
       }
     }
 
-    // KPIs
     const kpiBox = $('dash-kpis');
     if (kpiBox) {
       kpiBox.innerHTML = `
-        <div class="kpi-card"><div class="kpi-label">Aktif Parça</div><div class="kpi-value">${activeAll.length}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Temiz / Hazır</div><div class="kpi-value" style="color:var(--ok)">${cleanCount}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Kirlide</div><div class="kpi-value" style="color:var(--warn)">${dirtyCount}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Eskiler (Arşiv)</div><div class="kpi-value" style="color:var(--muted)">${archiveCount}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Aktif Parça</div><div class="kpi-value">${state.isSyncing ? '…' : activeAll.length}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Temiz &amp; Hazır</div><div class="kpi-value" style="color:var(--ok)">${state.isSyncing ? '…' : cleanCount}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Bu Hafta Planlı</div><div class="kpi-value" style="color:var(--gold)">${state.isSyncing ? '…' : weekPlannedCount}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Kirlide / Arşiv</div><div class="kpi-value" style="color:var(--muted)">${state.isSyncing ? '…' : `${dirtyCount} / ${archiveCount}`}</div></div>
       `;
     }
 
-    // Category distribution bars
     const catBox = $('dash-category-bars');
     if (catBox) {
       const total = Math.max(1, activeAll.length);
@@ -735,7 +1444,6 @@
       }).join('');
     }
 
-    // Top 5 Most Worn
     const topBox = $('dash-top-worn');
     if (topBox) {
       const top5 = [...activeAll].sort((a, b) => Number(b.Giyilme_Sayisi || 0) - Number(a.Giyilme_Sayisi || 0)).slice(0, 5);
@@ -750,34 +1458,28 @@
             <span class="badge badge-gold">${Number(item.Giyilme_Sayisi || 0)}×</span>
           </div>`).join('')
         : '<p class="muted-small">Henüz veri yok.</p>';
-      topBox.querySelectorAll('[data-detail-id]').forEach((el) => {
-        el.onclick = () => openDetailModal(el.dataset.detailId);
-      });
+      topBox.querySelectorAll('[data-detail-id]').forEach((el) => { el.onclick = () => openDetailModal(el.dataset.detailId); });
     }
 
-    // 90+ Days Unworn Alert
-    const unworn = activeAll.filter((item) => Number(item.Giyilme_Sayisi || 0) === 0 && daysSince(item.Alinma_Tarihi) >= 90);
+    const unworn = activeAll.filter((item) => Number(item.Giyilme_Sayisi || 0) === 0);
     if ($('dash-unworn-count')) $('dash-unworn-count').textContent = `${unworn.length} parça`;
     const unwornBox = $('dash-unworn-list');
     if (unwornBox) {
       unwornBox.innerHTML = unworn.length
-        ? unworn.map((item) => `
+        ? unworn.slice(0, 8).map((item) => `
           <div class="unworn-item">
             <img src="${itemImage(item)}" alt="${escapeHtml(item['Adı'])}">
             <div class="mini-item-info">
               <div class="mini-item-name">${escapeHtml(item['Adı'])}</div>
-              <div class="mini-item-meta">${daysSince(item.Alinma_Tarihi)} gündür giyilmedi · Eskilere ayırmayı düşün</div>
+              <div class="mini-item-meta">${escapeHtml(item.Mevsim)} · ${escapeHtml(item.Tarz)} · Henüz giyilmedi</div>
             </div>
             <button class="btn btn-sm btn-ghost" data-archive-id="${escapeHtml(item.ID)}" type="button">Arşivle</button>
           </div>`).join('')
-        : '<p class="muted-small">Harika! 90+ gündür hiç giyilmeyen aktif parçanız yok.</p>';
-      unwornBox.querySelectorAll('[data-archive-id]').forEach((btn) => {
-        btn.onclick = () => changeItemStatus(btn.dataset.archiveId, 'Eskiler');
-      });
+        : '<p class="muted-small">Harika! Tüm aktif parçalarınızı kullanıyorsunuz.</p>';
+      unwornBox.querySelectorAll('[data-archive-id]').forEach((btn) => { btn.onclick = () => changeItemStatus(btn.dataset.archiveId, 'Eskiler'); });
     }
   }
 
-  /* ---------- Render: Wardrobe ---------- */
   function renderWardrobe() {
     const chipsBox = $('wardrobe-cat-chips');
     if (chipsBox && !chipsBox.children.length) {
@@ -810,7 +1512,6 @@
     if ($('wardrobe-result-count')) $('wardrobe-result-count').textContent = `${list.length} parça listeleniyor`;
     const grid = $('wardrobe-grid');
     if (!grid) return;
-
     if (!list.length) {
       grid.innerHTML = `<div class="empty-state"><strong>Bu filtreye uygun parça bulunamadı</strong>Yeni bir kıyafet ekleyebilir veya filtreleri temizleyebilirsiniz.</div>`;
       return;
@@ -838,13 +1539,10 @@
           </div>
         </article>`;
     }).join('');
-
-    grid.querySelectorAll('[data-item-id]').forEach((card) => {
-      card.onclick = () => openDetailModal(card.dataset.itemId);
-    });
+    grid.querySelectorAll('[data-item-id]').forEach((card) => { card.onclick = () => openDetailModal(card.dataset.itemId); });
   }
 
-  /* ---------- Render: Weekly Calendar ---------- */
+  /* ---------- Weekly Calendar + Single-Day Swap + Full-Week Auto Fill ---------- */
   function renderCalendar() {
     const monIso = getMondayIso(state.weekOffset);
     const sunIso = addDays(monIso, 6);
@@ -875,14 +1573,17 @@
           <div class="plan-slot ${isExtra ? 'extra' : ''} ${plan.Giyildi_Mi ? 'worn' : ''}">
             <div class="plan-slot-head">
               <span class="plan-slot-title">${isExtra ? '★ ' : ''}${escapeHtml(plan.Etkinlik_Adi || plan.Zaman_Dilimi)}</span>
-              ${plan.Giyildi_Mi ? '<span class="badge badge-ok">Giyildi</span>' : `<span class="badge">${isExtra ? 'Ek Etkinlik' : 'Ana Kombin'}</span>`}
+              ${plan.Giyildi_Mi ? '<span class="badge badge-ok">Giyildi ✓</span>' : `<span class="badge">${isExtra ? 'Ek Etkinlik' : 'Ana Kombin'}</span>`}
             </div>
             <div class="plan-slot-thumbs">
               ${pcs.length ? pcs.map((p) => `<img src="${itemImage(p)}" title="${escapeHtml(p['Adı'])}" alt="${escapeHtml(p['Adı'])}">`).join('') : '<span class="muted-small">Parça seçilmemiş</span>'}
             </div>
             <div class="plan-slot-actions">
-              ${!plan.Giyildi_Mi ? `<button class="btn btn-sm btn-primary" data-act="worn" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Giyildi ✓</button>` : ''}
-              <button class="btn btn-sm btn-silver" data-act="mq" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Manken Gör</button>
+              ${!plan.Giyildi_Mi
+                ? `<button class="btn btn-sm btn-primary" data-act="worn" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Giyildi ✓</button>
+                   <button class="btn btn-sm btn-silver" data-act="swap" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Değiştir ↻</button>`
+                : `<button class="btn btn-sm btn-ghost" data-act="unworn" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Geri Al</button>`}
+              <button class="btn btn-sm btn-silver" data-act="mq" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">3D Gör</button>
               <button class="btn btn-sm btn-ghost" data-act="edit" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Düzenle</button>
               <button class="btn btn-sm btn-danger-ghost" data-act="del" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Sil</button>
             </div>
@@ -905,15 +1606,14 @@
     }
 
     wrap.innerHTML = html;
-
-    wrap.querySelectorAll('[data-add-plan]').forEach((btn) => {
-      btn.onclick = () => openPlanModal({ date: btn.dataset.addPlan, slot: btn.dataset.slot });
-    });
+    wrap.querySelectorAll('[data-add-plan]').forEach((btn) => { btn.onclick = () => openPlanModal({ date: btn.dataset.addPlan, slot: btn.dataset.slot }); });
     wrap.querySelectorAll('[data-act]').forEach((btn) => {
       const planId = btn.dataset.plan;
       const act = btn.dataset.act;
       btn.onclick = () => {
         if (act === 'worn') openWornModal(planId);
+        if (act === 'unworn') unmarkPlanWorn(planId);
+        if (act === 'swap') swapSinglePlan(planId);
         if (act === 'edit') openPlanModal({ planId });
         if (act === 'del') deletePlan(planId);
         if (act === 'mq') {
@@ -924,52 +1624,241 @@
     });
   }
 
+  async function fillEntireWeek() {
+    const clean = state.items.filter((x) => x.Durum === 'Aktif');
+    if (!clean.length) {
+      toast('Dolabınızda aktif ve temiz kıyafet yok.', 'err');
+      return;
+    }
+
+    const monIso = getMondayIso(state.weekOffset);
+    const weekDates = Array.from({ length: 7 }, (_, i) => addDays(monIso, i));
+    const existingMain = state.plans.filter((p) => weekDates.includes(p.Tarih) && p.Zaman_Dilimi === 'Ana Kombin');
+    const unwornExisting = existingMain.filter((p) => !p.Giyildi_Mi);
+
+    let overwriteUnworn = false;
+    if (existingMain.length > 0 && unwornExisting.length > 0) {
+      if (existingMain.length >= 7) {
+        if (!confirm('Bu hafta zaten tamamen dolu. "Giyildi" işaretlenmemiş günlerin kombinleri yeniden oluşturulsun mu?')) return;
+        overwriteUnworn = true;
+      } else {
+        overwriteUnworn = confirm('Bazı günler zaten planlı.\n\n• Tamam: Giyilmemiş tüm günleri yeniden doldur\n• İptal: Sadece boş günleri doldur');
+      }
+    }
+
+    const usedTopIds = [];
+    const usedBottomHistory = [];
+    const batchPlans = [];
+
+    // Seed rotation history with kept plans
+    weekDates.forEach((iso) => {
+      const keep = state.plans.find((p) => p.Tarih === iso && p.Zaman_Dilimi === 'Ana Kombin');
+      if (keep && (keep.Giyildi_Mi || !overwriteUnworn)) {
+        (keep.Kiyafet_ID_Listesi || []).forEach((id) => {
+          const it = state.items.find((x) => x.ID === id);
+          if (it && it.Kategori === 'Üst Giyim') usedTopIds.push(id);
+          if (it && it.Kategori === 'Alt Giyim') usedBottomHistory.push(id);
+        });
+      }
+    });
+
+    weekDates.forEach((iso) => {
+      const existing = state.plans.find((p) => p.Tarih === iso && p.Zaman_Dilimi === 'Ana Kombin');
+      if (existing && (existing.Giyildi_Mi || !overwriteUnworn)) return;
+
+      const extrasToday = state.plans.filter((p) => p.Tarih === iso && p.Zaman_Dilimi !== 'Ana Kombin');
+      const sameDayIds = extrasToday.flatMap((p) => p.Kiyafet_ID_Listesi || []);
+
+      const suggestion = pickOutfitForDay({
+        dateIso: iso,
+        occasionText: '',
+        usedTopIds,
+        usedBottomHistory,
+        sameDayIds,
+        excludedSignatures: []
+      });
+
+      const w = state.weather && state.weather.daily && state.weather.daily[iso];
+      const plan = {
+        Plan_ID: existing ? existing.Plan_ID : generateId('PLN'),
+        Tarih: iso,
+        Gun_Adi: TR_DAYS[parseIso(iso).getDay()],
+        Zaman_Dilimi: 'Ana Kombin',
+        Etkinlik_Adi: suggestion.eventName || 'Günlük Kombin',
+        Kiyafet_ID_Listesi: suggestion.itemIds,
+        AI_Manken_Gorsel_URL: '',
+        Hava_Durumu_Notu: w ? `${w.max}°/${w.min}°` : '',
+        Giyildi_Mi: false
+      };
+
+      if (existing) {
+        const idx = state.plans.findIndex((p) => p.Plan_ID === existing.Plan_ID);
+        state.plans[idx] = plan;
+      } else {
+        state.plans.push(plan);
+      }
+      batchPlans.push(plan);
+
+      suggestion.itemIds.forEach((id) => {
+        const it = state.items.find((x) => x.ID === id);
+        if (it && it.Kategori === 'Üst Giyim') usedTopIds.push(id);
+        if (it && it.Kategori === 'Alt Giyim') usedBottomHistory.push(id);
+      });
+    });
+
+    if (!batchPlans.length) {
+      toast('Doldurulacak boş gün kalmadı.', 'ok');
+      return;
+    }
+
+    saveLocal();
+    renderCalendar();
+    renderDashboard();
+    toast(`${batchPlans.length} günün kombini hava durumu & rotasyonla dolduruldu!`, 'ok');
+
+    if (state.settings.gasUrl) {
+      queueDriveTask(async () => {
+        try {
+          await gasPost({ action: 'savePlansBatch', plans: batchPlans });
+        } catch (err) {
+          toast('Yerelde kaydedildi, Drive senkronizasyonu bekleyebilir.', 'err');
+        }
+      });
+    }
+  }
+
+  async function swapSinglePlan(planId) {
+    const planIdx = state.plans.findIndex((p) => p.Plan_ID === planId);
+    if (planIdx === -1) return;
+    const plan = state.plans[planIdx];
+    if (plan.Giyildi_Mi) {
+      toast('Giyildi olarak işaretlenen kombin değiştirilemez; önce "Geri Al" yapın.', 'err');
+      return;
+    }
+
+    const oldSig = [...(plan.Kiyafet_ID_Listesi || [])].sort().join('|');
+    if (!state.rejectedCombosByPlan[planId]) state.rejectedCombosByPlan[planId] = [];
+    if (oldSig && !state.rejectedCombosByPlan[planId].includes(oldSig)) {
+      state.rejectedCombosByPlan[planId].push(oldSig);
+    }
+
+    // Collect tops used on the OTHER days of this week & bottoms on adjacent days
+    const targetDate = plan.Tarih;
+    const monIso = getMondayIso(state.weekOffset);
+    const weekDates = Array.from({ length: 7 }, (_, i) => addDays(monIso, i));
+    const prevDate = addDays(targetDate, -1);
+    const nextDate = addDays(targetDate, 1);
+
+    const usedTopIds = [];
+    const usedBottomHistory = [];
+    const sameDayIds = [];
+
+    state.plans.forEach((other) => {
+      if (other.Plan_ID === planId) return;
+      if (other.Tarih === targetDate) {
+        sameDayIds.push(...(other.Kiyafet_ID_Listesi || []));
+      } else if (weekDates.includes(other.Tarih)) {
+        (other.Kiyafet_ID_Listesi || []).forEach((id) => {
+          const it = state.items.find((x) => x.ID === id);
+          if (it && it.Kategori === 'Üst Giyim') usedTopIds.push(id);
+          if (it && it.Kategori === 'Alt Giyim' && (other.Tarih === prevDate || other.Tarih === nextDate)) {
+            usedBottomHistory.push(id);
+          }
+        });
+      }
+    });
+
+    const nextPick = pickOutfitForDay({
+      dateIso: targetDate,
+      occasionText: plan.Etkinlik_Adi || '',
+      usedTopIds,
+      usedBottomHistory,
+      sameDayIds,
+      excludedSignatures: state.rejectedCombosByPlan[planId]
+    });
+
+    // If all combos exhausted, reset history for this single plan and pick fresh
+    if (!nextPick.itemIds.length) {
+      state.rejectedCombosByPlan[planId] = [oldSig];
+      return swapSinglePlan(planId);
+    }
+
+    const updatedPlan = {
+      ...plan,
+      Kiyafet_ID_Listesi: nextPick.itemIds,
+      AI_Manken_Gorsel_URL: ''
+    };
+    state.plans[planIdx] = updatedPlan;
+    saveLocal();
+    renderCalendar();
+    renderDashboard();
+    toast(`${plan.Gun_Adi} kombini diğer günlere dokunulmadan yenilendi.`, 'ok');
+
+    if (state.settings.gasUrl) {
+      queueDriveTask(async () => {
+        try { await gasPost({ action: 'savePlan', plan: updatedPlan }); } catch (ignore) {}
+      });
+    }
+  }
+
   /* ---------- Render: AI View ---------- */
   function renderAiView() {
     const ind = $('ai-mode-indicator');
+    const key = getGeminiKey();
     if (ind) {
-      ind.innerHTML = getGeminiKey()
-        ? `● Gemini API aktif (<strong>${escapeHtml(state.settings.geminiModel)}</strong>) · Boy: ${escapeHtml(state.settings.Boy || 183)} cm`
-        : '○ Gemini API anahtarı girilmemiş — Akıllı yerel öneri motoru &amp; HTML5 Canvas Manken aktif.';
+      if (isLikelyValidGeminiKey(key)) {
+        ind.innerHTML = `● Gemini API aktif (<strong>${escapeHtml(state.settings.geminiModel)}</strong>) · 3D Manken: ${escapeHtml(state.settings.Boy || 183)} cm`;
+      } else if (key) {
+        ind.innerHTML = `⚠ API anahtarı <code>AIzaSy...</code> formatında değil — Ayarlar'dan güncelleyin.`;
+      } else {
+        ind.innerHTML = '○ Gemini anahtarı yok — Akıllı yerel motor &amp; 3D Saydam Manken aktif.';
+      }
     }
     if ($('mq-height-badge')) $('mq-height-badge').textContent = `${state.settings.Boy || 183} cm`;
     if ($('ai-combo-date') && !$('ai-combo-date').value) $('ai-combo-date').value = addDays(todayIso(), 1);
 
-    // Populate shopping category select once
     const shopCat = $('shop-cat');
     if (shopCat && !shopCat.children.length) {
       shopCat.innerHTML = Object.keys(CATEGORIES).map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
     }
 
-    // Populate mannequin picker
     const mqPicker = $('mq-piece-picker');
     if (mqPicker) {
       const actives = state.items.filter((i) => !isArchive(i.Durum));
       if (!state.selectedMqItemIds.size && actives.length) {
-        actives.slice(0, 4).forEach((i) => state.selectedMqItemIds.add(i.ID));
+        smartAutoSelectMannequinIds().forEach((id) => state.selectedMqItemIds.add(id));
       }
       mqPicker.innerHTML = actives.map((item) => `
         <div class="mq-pick-card ${state.selectedMqItemIds.has(item.ID) ? 'selected' : ''}" data-mq-id="${escapeHtml(item.ID)}">
-          <img src="${itemImage(item)}" alt="${escapeHtml(item['Adı'])}">
+          <img src="${itemImage(item)}" alt="${escapeHtml(item['Adı'])}" loading="lazy">
           <span>${escapeHtml(item['Adı'])}</span>
         </div>`).join('');
       mqPicker.querySelectorAll('[data-mq-id]').forEach((card) => {
         card.onclick = () => {
           const id = card.dataset.mqId;
-          if (state.selectedMqItemIds.has(id)) state.selectedMqItemIds.delete(id);
-          else state.selectedMqItemIds.add(id);
-          card.classList.toggle('selected');
-          renderMannequinCanvas($('ai-mannequin-canvas'), [...state.selectedMqItemIds], 'Kılık Studio Kombini');
+          const item = state.items.find((x) => x.ID === id);
+          if (state.selectedMqItemIds.has(id)) {
+            state.selectedMqItemIds.delete(id);
+          } else {
+            // Keep max 1 piece per category so 3D outfit stays clean
+            if (item) {
+              for (const sid of [...state.selectedMqItemIds]) {
+                const sit = state.items.find((x) => x.ID === sid);
+                if (sit && sit.Kategori === item.Kategori) state.selectedMqItemIds.delete(sid);
+              }
+            }
+            state.selectedMqItemIds.add(id);
+          }
+          renderAiView();
         };
       });
     }
 
-    if ($('ai-mannequin-canvas')) {
-      renderMannequinCanvas($('ai-mannequin-canvas'), [...state.selectedMqItemIds], 'Kılık Studio Kombini');
+    if ($('ai-panel-mannequin')?.classList.contains('active')) {
+      renderMannequinStage('ai', [...state.selectedMqItemIds], 'Kılık 3D Kombini');
     }
   }
 
-  /* ---------- Render: Settings ---------- */
   function renderSettings() {
     if ($('set-gas-url')) $('set-gas-url').value = state.settings.gasUrl || '';
     if ($('set-gemini-key')) $('set-gemini-key').value = state.settings.Gemini_API_Anahtari || '';
@@ -977,17 +1866,12 @@
     if ($('set-city')) $('set-city').value = state.settings.Sehir || 'İstanbul/Sultanbeyli';
     if ($('set-height')) $('set-height').value = state.settings.Boy || '183';
     if ($('set-theme')) $('set-theme').value = state.settings.Tema || 'Koyu';
+    updateGeminiKeyHint();
   }
 
-  /* ---------- Item CRUD & Modals ---------- */
-  function openModal(id) {
-    const el = $(id);
-    if (el) el.classList.remove('hidden');
-  }
-  function closeModal(id) {
-    const el = $(id);
-    if (el) el.classList.add('hidden');
-  }
+  /* ---------- Modals & Condition Chips ---------- */
+  function openModal(id) { const el = $(id); if (el) el.classList.remove('hidden'); }
+  function closeModal(id) { const el = $(id); if (el) el.classList.add('hidden'); }
 
   function populateSubcategories(cat, selectedSub) {
     const subSel = $('item-subcategory');
@@ -997,11 +1881,38 @@
     if (selectedSub && subs.includes(selectedSub)) subSel.value = selectedSub;
   }
 
+  function syncConditionChipsFromFields() {
+    const season = $('item-season').value;
+    const style = $('item-style').value;
+    const tags = $('item-ai-tags').value.toLowerCase();
+    document.querySelectorAll('#cond-weather-chips .cond-chip').forEach((btn) => {
+      if (btn.dataset.condWeather) btn.classList.toggle('active', btn.dataset.condWeather === season);
+      if (btn.dataset.condTag) btn.classList.toggle('active', tags.includes(btn.dataset.condTag));
+    });
+    document.querySelectorAll('#cond-occasion-chips .cond-chip').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.condStyle === style);
+    });
+  }
+
+  function setAiBanner(text, cls) {
+    const el = $('item-ai-status');
+    if (!el) return;
+    el.className = 'ai-autofill-banner mb-12' + (cls ? ' ' + cls : '');
+    el.innerHTML = `<span>${escapeHtml(text)}</span>`;
+  }
+
   function openItemModal(editItem, prefill) {
     state.pendingItemImage = null;
+
+    // Reset source tab to Fotoğraf Yükle cleanly every time
+    document.querySelectorAll('#item-source-tabs .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.srctab === 'photo'));
+    $('item-link-box').classList.add('hidden');
+
+    $('item-img-preview').removeAttribute('src');
     $('item-img-preview').classList.add('hidden');
     $('item-upload-placeholder').classList.remove('hidden');
-    $('item-compress-info').textContent = 'Otomatik boyutlandırma (max 900px, kota dostu)';
+    $('item-compress-info').textContent = 'Düşük bellek modu (max 800px, hızlı & güvenli)';
+    setAiBanner('Fotoğraf eklediğinizde kategori, alt kategori, renk ve isim otomatik doldurulur.', '');
 
     const catSel = $('item-category');
     if (!catSel.children.length) {
@@ -1010,9 +1921,7 @@
     const swBox = $('item-color-swatches');
     if (!swBox.children.length) {
       swBox.innerHTML = Object.entries(COLOR_HEX).map(([name, hex]) => `<button type="button" class="swatch" style="background:${hex}" title="${escapeHtml(name)}" data-color="${escapeHtml(name)}"></button>`).join('');
-      swBox.querySelectorAll('.swatch').forEach((s) => {
-        s.onclick = () => { $('item-color').value = s.dataset.color; };
-      });
+      swBox.querySelectorAll('.swatch').forEach((s) => { s.onclick = () => { $('item-color').value = s.dataset.color; }; });
     }
 
     const src = editItem || prefill || {};
@@ -1025,8 +1934,6 @@
     $('item-season').value = src.Mevsim || 'Mevsimlik';
     $('item-style').value = src.Tarz || 'Günlük';
     $('item-status').value = src.Durum || 'Aktif';
-    $('item-price').value = src.Fiyat !== undefined && src.Fiyat !== '' ? src.Fiyat : '';
-    $('item-date').value = src.Alinma_Tarihi || todayIso();
     $('item-src-url').value = src.Kaynak_Link || '';
     $('item-ai-tags').value = src.AI_Etiketleri || '';
     $('item-notes').value = src.Notlar || '';
@@ -1037,6 +1944,7 @@
       $('item-upload-placeholder').classList.add('hidden');
     }
 
+    syncConditionChipsFromFields();
     openModal('modal-item');
   }
 
@@ -1051,38 +1959,32 @@
       <div class="detail-hero">
         <img src="${itemImage(item)}" class="detail-img" alt="${escapeHtml(item['Adı'])}">
         <div class="btn-group">
-          <span class="badge ${archived ? '' : (dirty ? 'badge-warn' : 'badge-ok')}">${escapeHtml(item.Durum === 'Aktif' ? 'Aktif / Temiz' : item.Durum)}</span>
+          <span class="badge ${archived ? '' : (dirty ? 'badge-warn' : 'badge-ok')}">${escapeHtml(item.Durum === 'Aktif' ? 'Temiz / Aktif' : item.Durum)}</span>
           <span class="badge badge-gold">${Number(item.Giyilme_Sayisi || 0)} kez giyildi</span>
         </div>
         <div class="detail-meta-grid">
           <div class="detail-kv"><small>Kategori</small><strong>${escapeHtml(item.Kategori)} / ${escapeHtml(item.Alt_Kategori || '—')}</strong></div>
           <div class="detail-kv"><small>Renk</small><strong>${escapeHtml(item.Renk || '—')}</strong></div>
-          <div class="detail-kv"><small>Mevsim / Tarz</small><strong>${escapeHtml(item.Mevsim)} · ${escapeHtml(item.Tarz)}</strong></div>
-          <div class="detail-kv"><small>Fiyat / Tarih</small><strong>${item.Fiyat ? item.Fiyat + ' ₺' : '—'} · ${escapeHtml(item.Alinma_Tarihi || '—')}</strong></div>
+          <div class="detail-kv"><small>Hava Koşulu</small><strong>${escapeHtml(item.Mevsim)}</strong></div>
+          <div class="detail-kv"><small>Ortam / Tarz</small><strong>${escapeHtml(item.Tarz)}</strong></div>
         </div>
-        ${item.AI_Etiketleri ? `<div class="muted-small"><strong>Etiketler:</strong> ${escapeHtml(item.AI_Etiketleri)}</div>` : ''}
+        ${item.AI_Etiketleri ? `<div class="muted-small"><strong>Kullanım / Etiketler:</strong> ${escapeHtml(item.AI_Etiketleri)}</div>` : ''}
         ${item.Notlar ? `<div class="muted-small"><strong>Notlar:</strong> ${escapeHtml(item.Notlar)}</div>` : ''}
-        ${item.Kaynak_Link ? `<a href="${escapeHtml(item.Kaynak_Link)}" target="_blank" rel="noopener" class="btn btn-sm btn-ghost">Ürün Linkini Aç ↗</a>` : ''}
         <div class="btn-group mt-8">
-          ${!archived ? `<button class="btn btn-sm btn-silver" id="det-toggle-dirty" type="button">${dirty ? 'Temiz Olarak İşaretle' : 'Kirlide İşaretle'}</button>` : ''}
-          <button class="btn btn-sm ${archived ? 'btn-primary' : 'btn-danger-ghost'}" id="det-toggle-archive" type="button">${archived ? 'Aktife Geri Al' : 'Eskilere Taşı'}</button>
+          ${!archived ? `<button class="btn btn-sm btn-silver" id="det-toggle-dirty" type="button">${dirty ? 'Temiz İşaretle' : 'Kirlide İşaretle'}</button>` : ''}
+          <button class="btn btn-sm ${archived ? 'btn-primary' : 'btn-ghost'}" id="det-toggle-archive" type="button">${archived ? 'Aktife Geri Al' : 'Eskilere Taşı'}</button>
           <button class="btn btn-sm btn-ghost" id="det-edit" type="button">Düzenle</button>
+          <button class="btn btn-sm btn-danger-ghost" id="det-perm-delete" type="button">Kalıcı Sil</button>
         </div>
       </div>`;
 
-    if ($('det-toggle-dirty')) {
-      $('det-toggle-dirty').onclick = () => {
-        changeItemStatus(item.ID, dirty ? 'Aktif' : 'Kirlide');
-        closeModal('modal-detail');
-      };
-    }
-    $('det-toggle-archive').onclick = () => {
-      changeItemStatus(item.ID, archived ? 'Aktif' : 'Eskiler');
+    if ($('det-toggle-dirty')) $('det-toggle-dirty').onclick = () => { changeItemStatus(item.ID, dirty ? 'Aktif' : 'Kirlide'); closeModal('modal-detail'); };
+    $('det-toggle-archive').onclick = () => { changeItemStatus(item.ID, archived ? 'Aktif' : 'Eskiler'); closeModal('modal-detail'); };
+    $('det-edit').onclick = () => { closeModal('modal-detail'); openItemModal(item); };
+    $('det-perm-delete').onclick = () => {
+      if (!confirm(`"${item['Adı']}" kalıcı olarak silinecek (Drive görseli çöp kutusuna taşınır). Onaylıyor musunuz?`)) return;
+      permanentDeleteItem(item.ID);
       closeModal('modal-detail');
-    };
-    $('det-edit').onclick = () => {
-      closeModal('modal-detail');
-      openItemModal(item);
     };
     openModal('modal-detail');
   }
@@ -1094,13 +1996,19 @@
     saveLocal();
     renderAll();
     toast(newStatus === 'Eskiler' ? 'Parça Eskiler arşivine taşındı.' : `Durum güncellendi: ${newStatus}`, 'ok');
-
     if (state.settings.gasUrl) {
-      try {
-        await gasPost({ action: 'updateItem', item: { ID: itemId, Durum: newStatus } });
-      } catch (err) {
-        toast('Yerelde güncellendi, Drive senkronizasyonu bekleyebilir.', 'err');
-      }
+      queueDriveTask(() => gasPost({ action: 'updateItem', item: { ID: itemId, Durum: newStatus } }).catch(() => {}));
+    }
+  }
+
+  async function permanentDeleteItem(itemId) {
+    state.items = state.items.filter((i) => i.ID !== itemId);
+    state.plans.forEach((p) => { p.Kiyafet_ID_Listesi = (p.Kiyafet_ID_Listesi || []).filter((id) => id !== itemId); });
+    saveLocal();
+    renderAll();
+    toast('Kıyafet kalıcı olarak silindi.');
+    if (state.settings.gasUrl) {
+      queueDriveTask(() => gasPost({ action: 'permanentDeleteItem', id: itemId }).catch(() => {}));
     }
   }
 
@@ -1108,86 +2016,62 @@
     e.preventDefault();
     const editId = $('item-id').value;
     const existing = editId ? state.items.find((i) => i.ID === editId) : null;
+    const pendingImg = state.pendingItemImage;
+
     const record = {
       ID: editId || generateId('KLK'),
-      'Adı': $('item-name').value.trim(),
+      'Adı': $('item-name').value.trim() || `${$('item-color').value || ''} ${$('item-subcategory').value}`.trim(),
       Kategori: $('item-category').value,
       Alt_Kategori: $('item-subcategory').value,
       Renk: $('item-color').value.trim(),
       Mevsim: $('item-season').value,
       Tarz: $('item-style').value,
       Durum: $('item-status').value,
-      Gorsel_URL: state.pendingItemImage ? state.pendingItemImage.dataUrl : (existing ? existing.Gorsel_URL : ''),
+      Gorsel_URL: pendingImg ? pendingImg.dataUrl : (existing ? existing.Gorsel_URL : ''),
       Kaynak_Link: $('item-src-url').value.trim(),
-      Fiyat: $('item-price').value ? Number($('item-price').value) : '',
-      Alinma_Tarihi: $('item-date').value || todayIso(),
+      Fiyat: existing ? (existing.Fiyat || '') : '',
+      Alinma_Tarihi: existing ? (existing.Alinma_Tarihi || todayIso()) : todayIso(),
       Giyilme_Sayisi: existing ? Number(existing.Giyilme_Sayisi || 0) : 0,
       Notlar: $('item-notes').value.trim(),
       AI_Etiketleri: $('item-ai-tags').value.trim()
     };
 
-    const btn = $('btn-item-save');
-    btn.disabled = true;
-    btn.textContent = 'Kaydediliyor...';
-
-    try {
-      if (state.settings.gasUrl) {
-        const res = await gasPost({
-          action: existing ? 'updateItem' : 'addItem',
-          item: { ...record, Gorsel_URL: state.pendingItemImage ? '' : record.Gorsel_URL },
-          imageBase64: state.pendingItemImage ? state.pendingItemImage.base64 : undefined,
-          imageMime: state.pendingItemImage ? state.pendingItemImage.mime : undefined
-        });
-        if (res.ok && res.item) {
-          record.Gorsel_URL = res.item.Gorsel_URL || record.Gorsel_URL;
-        }
-      }
-
-      if (existing) {
-        const idx = state.items.findIndex((x) => x.ID === existing.ID);
-        state.items[idx] = record;
-      } else {
-        state.items.unshift(record);
-      }
-      saveLocal();
-      closeModal('modal-item');
-      renderAll();
-      toast(existing ? 'Kıyafet güncellendi.' : 'Kıyafet gardıroba eklendi.', 'ok');
-    } catch (err) {
-      if (existing) {
-        const idx = state.items.findIndex((x) => x.ID === existing.ID);
-        state.items[idx] = record;
-      } else {
-        state.items.unshift(record);
-      }
-      saveLocal();
-      closeModal('modal-item');
-      renderAll();
-      toast('Yerelde kaydedildi (Drive hatası: ' + err.message + ')', 'err');
-    } finally {
-      btn.disabled = false;
-      btn.textContent = 'Kaydet';
-    }
-  }
-
-  /* ---------- Fetch URL Metadata (CORS via GAS Proxy) ---------- */
-  async function fetchProductMeta(url) {
-    if (!url || !/^https?:\/\//i.test(url)) {
-      toast('Lütfen geçerli bir http/https linki girin.', 'err');
-      return null;
-    }
-    if (state.settings.gasUrl) {
-      try {
-        const res = await gasGet({ action: 'fetchUrlMeta', url });
-        if (res && res.ok) return res;
-        toast(res.error || 'Site bilgisi alınamadı.', 'err');
-      } catch (err) {
-        toast('Link okuma proxy hatası: ' + err.message, 'err');
-      }
+    // Optimistic instant save so user can immediately shoot the next photo!
+    if (existing) {
+      const idx = state.items.findIndex((x) => x.ID === existing.ID);
+      state.items[idx] = record;
     } else {
-      toast('Otomatik link okuma için Ayarlar > Apps Script URL bağlayın veya bilgileri manuel girin.', 'err');
+      state.items.unshift(record);
     }
-    return null;
+    state.pendingItemImage = null;
+    clearItemDraft();
+    saveLocal();
+    closeModal('modal-item');
+    renderAll();
+    toast(state.settings.gasUrl ? 'Eklendi! Drive yüklemesi arka planda yapılıyor.' : 'Kıyafet gardıroba eklendi.', 'ok');
+
+    if (state.settings.gasUrl) {
+      queueDriveTask(async () => {
+        try {
+          const res = await gasPost({
+            action: existing ? 'updateItem' : 'addItem',
+            item: { ...record, Gorsel_URL: pendingImg ? '' : record.Gorsel_URL },
+            imageBase64: pendingImg ? pendingImg.base64 : undefined,
+            imageMime: pendingImg ? pendingImg.mime : undefined
+          });
+          if (res.ok && res.item) {
+            const idx = state.items.findIndex((x) => x.ID === record.ID);
+            if (idx !== -1 && res.item.Gorsel_URL) {
+              state.items[idx].Gorsel_URL = res.item.Gorsel_URL;
+              saveLocal();
+              renderWardrobe();
+            }
+          }
+        } catch (err) {
+          toast('Arka plan Drive yüklemesi başarısız: ' + err.message, 'err');
+        }
+      });
+    }
   }
 
   /* ---------- Plan Modal & Worn Flow ---------- */
@@ -1216,7 +2100,7 @@
           <div class="picker-grid">
             ${pool.map((item) => `
               <div class="pick-item ${state.selectedPlanItemIds.has(item.ID) ? 'selected' : ''} ${item.Durum === 'Kirlide' ? 'dirty' : ''}" data-pick-id="${escapeHtml(item.ID)}">
-                <img src="${itemImage(item)}" alt="${escapeHtml(item['Adı'])}">
+                <img src="${itemImage(item)}" alt="${escapeHtml(item['Adı'])}" loading="lazy">
                 <span>${escapeHtml(item['Adı'])}${item.Durum === 'Kirlide' ? ' (K)' : ''}</span>
               </div>`).join('')}
           </div>
@@ -1236,20 +2120,26 @@
   async function handlePlanSubmit(e) {
     e.preventDefault();
     const dateIso = $('plan-date').value;
+    const slot = $('plan-slot').value;
     const ids = [...state.selectedPlanItemIds];
-    if (!ids.length) {
-      toast('Lütfen en az bir kıyafet seçin.', 'err');
-      return;
+    if (!ids.length) { toast('Lütfen en az bir kıyafet seçin.', 'err'); return; }
+
+    let existingId = $('plan-id').value;
+    let existing = existingId ? state.plans.find((p) => p.Plan_ID === existingId) : null;
+
+    // Prevent hidden duplicate Ana Kombin on the same date!
+    if (!existing && slot === 'Ana Kombin') {
+      const dupMain = state.plans.find((p) => p.Tarih === dateIso && p.Zaman_Dilimi === 'Ana Kombin');
+      if (dupMain) { existing = dupMain; existingId = dupMain.Plan_ID; }
     }
-    const existingId = $('plan-id').value;
-    const existing = existingId ? state.plans.find((p) => p.Plan_ID === existingId) : null;
+
     const w = state.weather && state.weather.daily && state.weather.daily[dateIso];
     const plan = {
       Plan_ID: existingId || generateId('PLN'),
       Tarih: dateIso,
       Gun_Adi: TR_DAYS[parseIso(dateIso).getDay()],
-      Zaman_Dilimi: $('plan-slot').value,
-      Etkinlik_Adi: $('plan-event-name').value.trim() || ($('plan-slot').value === 'Ana Kombin' ? 'Günlük Kombin' : 'Ek Etkinlik'),
+      Zaman_Dilimi: slot,
+      Etkinlik_Adi: $('plan-event-name').value.trim() || (slot === 'Ana Kombin' ? 'Günlük Kombin' : 'Ek Etkinlik'),
       Kiyafet_ID_Listesi: ids,
       AI_Manken_Gorsel_URL: existing ? (existing.AI_Manken_Gorsel_URL || '') : '',
       Hava_Durumu_Notu: w ? `${w.max}°/${w.min}°` : '',
@@ -1267,9 +2157,8 @@
     renderCalendar();
     renderDashboard();
     toast('Kombin takvime kaydedildi.', 'ok');
-
     if (state.settings.gasUrl) {
-      try { await gasPost({ action: 'savePlan', plan }); } catch (err) { toast('Drive plan senkronizasyon hatası.', 'err'); }
+      queueDriveTask(() => gasPost({ action: 'savePlan', plan }).catch(() => {}));
     }
   }
 
@@ -1280,7 +2169,7 @@
     renderDashboard();
     toast('Kombin silindi.');
     if (state.settings.gasUrl) {
-      try { await gasPost({ action: 'deletePlan', planId }); } catch (err) {}
+      queueDriveTask(() => gasPost({ action: 'deletePlan', planId }).catch(() => {}));
     }
   }
 
@@ -1320,27 +2209,51 @@
     renderAll();
     toast('Giyilme sayıları +1 güncellendi!', 'ok');
     if (state.settings.gasUrl) {
-      try { await gasPost({ action: 'markPlanWorn', planId: plan.Plan_ID, dirtyItemIds: dirtyIds }); } catch (err) {}
+      queueDriveTask(() => gasPost({ action: 'markPlanWorn', planId: plan.Plan_ID, dirtyItemIds: dirtyIds }).catch(() => {}));
     }
   }
 
-  /* ---------- AI Flows: Auto-Tag, Combo, Shopping Scorer ---------- */
-  async function runAiAutoTag() {
+  async function unmarkPlanWorn(planId) {
+    const plan = state.plans.find((p) => p.Plan_ID === planId);
+    if (!plan || !plan.Giyildi_Mi) return;
+    plan.Giyildi_Mi = false;
+    (plan.Kiyafet_ID_Listesi || []).forEach((id) => {
+      const item = state.items.find((x) => x.ID === id);
+      if (item) item.Giyilme_Sayisi = Math.max(0, Number(item.Giyilme_Sayisi || 0) - 1);
+    });
+    saveLocal();
+    renderAll();
+    toast('Giyildi işareti geri alındı.', 'ok');
+    if (state.settings.gasUrl) {
+      queueDriveTask(() => gasPost({ action: 'unmarkPlanWorn', planId }).catch(() => {}));
+    }
+  }
+
+  /* ---------- AI Auto-Tag, Combo & Shopping Scorer ---------- */
+  async function runAiAutoTag(silentNoKey) {
     if (!state.pendingItemImage) {
-      toast('Önce bir kıyafet fotoğrafı yükleyin.', 'err');
+      if (!silentNoKey) toast('Önce bir kıyafet fotoğrafı yükleyin.', 'err');
       return;
     }
-    if (!getGeminiKey()) {
-      toast('AI etiketleme için Ayarlar ekranından Gemini API anahtarınızı girin.', 'err');
+    const key = getGeminiKey();
+    if (!key) {
+      setAiBanner('Renk otomatik algılandı. İsim/kategori oto-doldurma için Ayarlar’dan AIzaSy... anahtarı ekleyin.', 'warn');
+      if (!silentNoKey) toast('Gemini API anahtarı gerekli.', 'err');
       return;
     }
+    if (!isLikelyValidGeminiKey(key)) {
+      setAiBanner('API anahtarınız AIzaSy... ile başlamıyor. Renk otomatik dolduruldu; AI Studio’dan yeni anahtar alabilirsiniz.', 'warn');
+      if (!silentNoKey) toast('Geçersiz Gemini API anahtar formatı.', 'err');
+      return;
+    }
+
     const btn = $('btn-item-ai-tag');
     btn.disabled = true;
-    btn.textContent = 'Analiz...';
+    setAiBanner('AI fotoğrafı inceliyor — kategori, renk ve isim dolduruluyor...', '');
     try {
       const json = await callGemini([
         { inline_data: { mime_type: state.pendingItemImage.mime, data: state.pendingItemImage.base64 } },
-        { text: `Bu kıyafet fotoğrafını analiz et ve SADECE şu JSON şemasını döndür: {"name":"kısa Türkçe ad","category":"Üst Giyim|Alt Giyim|Dış Giyim|Ayakkabı|Aksesuar","subCategory":"uygun alt kategori","color":"Türkçe renk","season":"Yaz|Kış|Mevsimlik","style":"Günlük|Spor|Şık|İş","tags":"virgülle 3-5 etiket"}` }
+        { text: `Bu erkek kıyafet fotoğrafını incele ve SADECE şu JSON şemasını döndür: {"name":"kısa Türkçe ad (ör: Lacivert Çizgili Gömlek)","category":"Üst Giyim|Alt Giyim|Dış Giyim|Ayakkabı|Aksesuar","subCategory":"Tişört|Gömlek|Sweatshirt|Kazak|Hırka|Jogger Pantolon|Kot Pantolon|Kumaş Pantolon|Şort|Mont|Ceket|Yelek|Sneaker|Bot|Klasik Ayakkabı|Loafer|Spor Ayakkabı|Saat|Kemer|Çanta|Gözlük|Kravat / Mendil","color":"Türkçe ana renk","season":"Yaz|Kış|Mevsimlik","style":"Günlük|Spor|Şık|İş","tags":"virgülle 3-4 kısa etiket"}` }
       ], true);
       if (json.name) $('item-name').value = json.name;
       if (json.category && CATEGORIES[json.category]) {
@@ -1351,12 +2264,15 @@
       if (json.season) $('item-season').value = json.season;
       if (json.style) $('item-style').value = json.style;
       if (json.tags) $('item-ai-tags').value = Array.isArray(json.tags) ? json.tags.join(', ') : json.tags;
-      toast('Fotoğraf AI ile etiketlendi!', 'ok');
+      syncConditionChipsFromFields();
+      saveItemDraft();
+      setAiBanner(`✓ AI algıladı: ${json.name || ''} (${json.category || ''}, ${json.color || ''})`, 'ok');
+      toast('Kıyafet bilgileri AI ile otomatik dolduruldu!', 'ok');
     } catch (err) {
-      toast('AI etiketleme hatası: ' + err.message, 'err');
+      setAiBanner(`AI tanıma hatası: ${err.message}. Bilgileri elle düzenleyebilirsiniz.`, 'warn');
+      if (!silentNoKey) toast('AI etiketleme hatası: ' + err.message, 'err');
     } finally {
       btn.disabled = false;
-      btn.textContent = 'AI Etiketle';
     }
   }
 
@@ -1372,26 +2288,23 @@
 
     let result;
     try {
-      if (getGeminiKey() && cleanItems.length > 0) {
+      if (isLikelyValidGeminiKey(getGeminiKey()) && cleanItems.length > 0) {
         const catalog = cleanItems.map((i) => ({ id: i.ID, ad: i['Adı'], kat: i.Kategori, alt: i.Alt_Kategori, renk: i.Renk, mevsim: i.Mevsim, tarz: i.Tarz }));
         const ai = await callGemini([
-          { text: `Kullanıcı 183 cm erkek. İstek: "${prompt}". Hava durumu: ${w ? w.max + '°C / ' + w.min + '°C' : 'Bilinmiyor'}. SADECE aşağıdaki AKTİF & TEMİZ dolap parçalarından kombin seç ve şu JSON formatını döndür: {"title":"Kombin başlığı","eventName":"Kısa etkinlik adı","itemIds":["ID1","ID2"],"reason":"Neden bu kombin seçildi (Türkçe)"}. Dolap: ${JSON.stringify(catalog)}` }
+          { text: `Kullanıcı ${state.settings.Boy || 183} cm erkek. İstek: "${prompt}". Hava: ${w ? w.max + '°C / ' + w.min + '°C' : 'Bilinmiyor'}. SADECE şu AKTİF & TEMİZ dolaptan seç ve JSON döndür: {"title":"Başlık","eventName":"Etkinlik","itemIds":["ID1","ID2"],"reason":"Kısa gerekçe"}. Dolap: ${JSON.stringify(catalog)}` }
         ], true);
         const validIds = (ai.itemIds || []).filter((id) => cleanItems.some((c) => c.ID === id));
-        if (validIds.length >= 2) {
-          result = { title: ai.title || 'AI Stil Önerisi', eventName: ai.eventName || 'AI Kombini', itemIds: validIds, reason: ai.reason || '' };
-        }
+        if (validIds.length >= 2) result = { title: ai.title || 'AI Stil Önerisi', eventName: ai.eventName || 'AI Kombini', itemIds: validIds, reason: ai.reason || '' };
       }
       if (!result) result = generateLocalCombo(prompt, dateIso);
     } catch (err) {
-      toast('Gemini yanıt vermedi, yerel stil motoru kullanıldı.', 'err');
+      toast('Gemini yanıt vermedi, akıllı yerel motor kullanıldı.', 'err');
       result = generateLocalCombo(prompt, dateIso);
     } finally {
       btn.disabled = false;
       btn.textContent = 'Kombin Oluştur';
     }
 
-    state.lastAiCombo = { ...result, dateIso, slot };
     const pcs = result.itemIds.map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
     $('ai-combo-result').innerHTML = `
       <article class="glass-card">
@@ -1408,10 +2321,9 @@
         </div>
         <div class="btn-group">
           <button class="btn btn-primary" id="btn-save-ai-combo" type="button">Takvime Ekle (${escapeHtml(dateIso)})</button>
-          <button class="btn btn-silver" id="btn-mq-ai-combo" type="button">Manken Üzerinde Gör</button>
+          <button class="btn btn-silver" id="btn-mq-ai-combo" type="button">3D Manken Gör</button>
         </div>
       </article>`;
-
     $('btn-save-ai-combo').onclick = () => {
       openPlanModal({ date: dateIso, slot, itemIds: result.itemIds });
       $('plan-event-name').value = result.eventName || result.title;
@@ -1425,7 +2337,6 @@
       Kategori: $('shop-cat').value,
       Renk: $('shop-color').value.trim(),
       Tarz: $('shop-style').value,
-      Fiyat: $('shop-price').value ? Number($('shop-price').value) : '',
       Kaynak_Link: $('shop-url').value.trim()
     };
     const btn = $('btn-shop-score');
@@ -1435,15 +2346,11 @@
     let result;
     const active = state.items.filter((i) => !isArchive(i.Durum));
     try {
-      if (getGeminiKey() && active.length > 0) {
+      if (isLikelyValidGeminiKey(getGeminiKey()) && active.length > 0) {
         const catalog = active.map((i) => ({ id: i.ID, ad: i['Adı'], kat: i.Kategori, renk: i.Renk, tarz: i.Tarz }));
         const parts = [];
-        if (state.pendingShopImage) {
-          parts.push({ inline_data: { mime_type: state.pendingShopImage.mime, data: state.pendingShopImage.base64 } });
-        }
-        parts.push({
-          text: `Sen kıdemli erkek stil danışmanısın. Kullanıcı 183 cm boyunda. Aday ürün: ${JSON.stringify(candidate)}. Mevcut aktif dolap: ${JSON.stringify(catalog)}. 100 üzerinden uyum puanı ver ve SADECE şu JSON'u döndür: {"score":85,"verdict":"kısa hüküm","combos":4,"matchedIds":["ID1","ID2"],"summary":"Bu parça dolabındaki X, Y, Z parçalarıyla ... farklı kombin çıkarır.","advice":"Kısa stil ve alışveriş tavsiyesi"}`
-        });
+        if (state.pendingShopImage) parts.push({ inline_data: { mime_type: state.pendingShopImage.mime, data: state.pendingShopImage.base64 } });
+        parts.push({ text: `Erkek stil danışmanısın. Aday: ${JSON.stringify(candidate)}. Dolap: ${JSON.stringify(catalog)}. JSON döndür: {"score":85,"verdict":"kısa hüküm","combos":4,"matchedIds":["ID1"],"summary":"...","advice":"..."}` });
         const ai = await callGemini(parts, true);
         if (ai && typeof ai.score === 'number') {
           result = {
@@ -1470,9 +2377,7 @@
     $('shop-score-result').innerHTML = `
       <article class="glass-card score-card">
         <div class="score-top">
-          <div class="score-ring" style="background:conic-gradient(${color} ${result.score * 3.6}deg, rgba(255,255,255,0.08) 0)">
-            <span style="color:${color}">${result.score}</span>
-          </div>
+          <div class="score-ring" style="background:conic-gradient(${color} ${result.score * 3.6}deg, rgba(255,255,255,0.08) 0)"><span style="color:${color}">${result.score}</span></div>
           <div style="flex:1;min-width:180px;">
             <div class="eyebrow gold">Uyum Puanı / 100</div>
             <h3 class="card-title">${escapeHtml(result.verdict)}</h3>
@@ -1483,241 +2388,36 @@
         ${matchedItems.length ? `<div class="match-grid">${matchedItems.map((m) => `<div class="match-chip"><img src="${itemImage(m)}" alt="${escapeHtml(m['Adı'])}"><span>${escapeHtml(m['Adı'])}</span></div>`).join('')}</div>` : ''}
         <button class="btn btn-primary" id="btn-shop-buy-add" type="button">Aldım, Dolaba Ekle</button>
       </article>`;
-
-    $('btn-shop-buy-add').onclick = () => {
-      openItemModal(null, {
-        ...candidate,
-        Gorsel_URL: state.pendingShopImage ? state.pendingShopImage.dataUrl : ''
-      });
-    };
+    $('btn-shop-buy-add').onclick = () => openItemModal(null, { ...candidate, Gorsel_URL: state.pendingShopImage ? state.pendingShopImage.dataUrl : '' });
   }
 
-  /* ---------- HTML5 Canvas 183 cm Editorial Lookbook Engine ---------- */
-  function loadImageForCanvas(src) {
-    return new Promise((resolve) => {
-      if (!src) return resolve(null);
-      const img = new Image();
-      if (!src.startsWith('data:')) img.crossOrigin = 'anonymous';
-      img.onload = () => resolve(img);
-      img.onerror = () => resolve(null);
-      img.src = src;
-    });
+  async function fetchProductMeta(url) {
+    if (!url || !/^https?:\/\//i.test(url)) { toast('Geçerli bir http/https linki girin.', 'err'); return null; }
+    if (!state.settings.gasUrl) { toast('Link okuma için Ayarlar > Apps Script URL bağlayın.', 'err'); return null; }
+    try {
+      const res = await gasGet({ action: 'fetchUrlMeta', url });
+      if (res && res.ok) return res;
+      toast(res.error || 'Site bilgisi alınamadı.', 'err');
+    } catch (err) { toast('Link proxy hatası: ' + err.message, 'err'); }
+    return null;
   }
 
-  async function renderMannequinCanvas(canvas, itemIds, titleText) {
-    if (!canvas) return null;
-    const ctx = canvas.getContext('2d');
-    const W = canvas.width;
-    const H = canvas.height;
-    const heightCm = Number(state.settings.Boy || 183);
-
-    // 1. Dark editorial studio background
-    const bg = ctx.createLinearGradient(0, 0, W, H);
-    bg.addColorStop(0, '#12141a');
-    bg.addColorStop(0.55, '#0b0c10');
-    bg.addColorStop(1, '#07080a');
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, W, H);
-
-    // Subtle hairline architectural frame
-    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(28, 28, W - 56, H - 56);
-
-    // Header
-    ctx.fillStyle = '#d4af37';
-    ctx.font = '600 18px sans-serif';
-    ctx.fillText('KILIK ATELIER  •  SANAL MANKEN', 58, 76);
-
-    ctx.fillStyle = '#f5f6f8';
-    ctx.font = '700 34px Georgia, serif';
-    ctx.fillText((titleText || 'Kombin Panosu').slice(0, 34), 58, 120);
-
-    ctx.fillStyle = '#8b92a1';
-    ctx.font = '500 18px sans-serif';
-    ctx.fillText(`Oran: ${heightCm} cm Erkek Silüeti  •  ${state.settings.Sehir || 'İstanbul'}`, 58, 152);
-
-    // Items grouped by role
-    const pcs = (itemIds || []).map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
-    const outer = pcs.find((p) => p.Kategori === 'Dış Giyim');
-    const top = pcs.find((p) => p.Kategori === 'Üst Giyim');
-    const bottom = pcs.find((p) => p.Kategori === 'Alt Giyim');
-    const shoe = pcs.find((p) => p.Kategori === 'Ayakkabı');
-
-    // 2. Center tailored 183 cm male silhouette
-    const cx = 310;
-    // Spotlight glow
-    const spot = ctx.createRadialGradient(cx, 560, 40, cx, 560, 320);
-    spot.addColorStop(0, 'rgba(255,255,255,0.08)');
-    spot.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.fillStyle = spot;
-    ctx.fillRect(0, 180, 620, 860);
-
-    // Head & neck
-    ctx.fillStyle = '#252932';
-    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-    ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.ellipse(cx, 255, 36, 46, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    ctx.fillRect(cx - 14, 298, 28, 28);
-
-    // Torso (Top)
-    ctx.fillStyle = top ? colorToHex(top.Renk) : '#2e333e';
-    ctx.beginPath();
-    ctx.moveTo(cx - 88, 342);
-    ctx.lineTo(cx + 88, 342);
-    ctx.lineTo(cx + 72, 608);
-    ctx.lineTo(cx - 72, 608);
-    ctx.closePath();
-    ctx.fill(); ctx.stroke();
-
-    // Arms & Jacket / Outerwear overlay
-    if (outer) {
-      ctx.fillStyle = colorToHex(outer.Renk);
-      ctx.beginPath();
-      ctx.moveTo(cx - 102, 336);
-      ctx.lineTo(cx - 26, 336);
-      ctx.lineTo(cx - 16, 628);
-      ctx.lineTo(cx - 98, 624);
-      ctx.lineTo(cx - 122, 616);
-      ctx.lineTo(cx - 134, 386);
-      ctx.closePath();
-      ctx.fill(); ctx.stroke();
-
-      ctx.beginPath();
-      ctx.moveTo(cx + 102, 336);
-      ctx.lineTo(cx + 26, 336);
-      ctx.lineTo(cx + 16, 628);
-      ctx.lineTo(cx + 98, 624);
-      ctx.lineTo(cx + 122, 616);
-      ctx.lineTo(cx + 134, 386);
-      ctx.closePath();
-      ctx.fill(); ctx.stroke();
-    } else {
-      ctx.fillStyle = top ? colorToHex(top.Renk) : '#2a2e38';
-      ctx.beginPath(); ctx.roundRect(cx - 122, 344, 34, 240, 14); ctx.fill(); ctx.stroke();
-      ctx.beginPath(); ctx.roundRect(cx + 88, 344, 34, 240, 14); ctx.fill(); ctx.stroke();
+  async function tryAiMannequinPhoto(targetKey, itemIds) {
+    if (!isLikelyValidGeminiKey(getGeminiKey())) {
+      toast('Foto-gerçekçi AI üretim için geçerli AIzaSy... Gemini anahtarı gerekli.', 'err');
+      return;
     }
-
-    // Legs (Bottom)
-    ctx.fillStyle = bottom ? colorToHex(bottom.Renk) : '#1f232b';
-    ctx.beginPath();
-    ctx.moveTo(cx - 70, 612);
-    ctx.lineTo(cx + 70, 612);
-    ctx.lineTo(cx + 58, 976);
-    ctx.lineTo(cx + 12, 976);
-    ctx.lineTo(cx, 720);
-    ctx.lineTo(cx - 12, 976);
-    ctx.lineTo(cx - 58, 976);
-    ctx.closePath();
-    ctx.fill(); ctx.stroke();
-
-    // Shoes
-    ctx.fillStyle = shoe ? colorToHex(shoe.Renk) : '#15171c';
-    ctx.beginPath(); ctx.roundRect(cx - 64, 980, 56, 26, 9); ctx.fill(); ctx.stroke();
-    ctx.beginPath(); ctx.roundRect(cx + 8, 980, 56, 26, 9); ctx.fill(); ctx.stroke();
-
-    // Ground shadow & height ruler
-    ctx.fillStyle = 'rgba(0,0,0,0.45)';
-    ctx.beginPath(); ctx.ellipse(cx, 1014, 104, 12, 0, 0, Math.PI * 2); ctx.fill();
-
-    ctx.strokeStyle = 'rgba(212,175,55,0.45)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.moveTo(92, 209); ctx.lineTo(92, 1006); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(82, 209); ctx.lineTo(102, 209); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(82, 1006); ctx.lineTo(102, 1006); ctx.stroke();
-    ctx.fillStyle = '#d4af37';
-    ctx.font = '600 15px sans-serif';
-    ctx.fillText(`${heightCm} cm`, 62, 614);
-
-    // 3. Right column framed garment cards with callout lines
-    const cardX = 560;
-    const cardW = 280;
-    const cardH = 152;
-    const gap = 18;
-    const displayPcs = pcs.slice(0, 5);
-    const startY = 196;
-
-    for (let i = 0; i < displayPcs.length; i++) {
-      const p = displayPcs[i];
-      const y = startY + i * (cardH + gap);
-
-      // Callout line
-      ctx.strokeStyle = 'rgba(226,230,238,0.26)';
-      ctx.lineWidth = 1.2;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(cx + 76, Math.min(980, Math.max(290, 380 + i * 145)));
-      ctx.lineTo(cardX - 6, y + cardH / 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      // Card
-      ctx.fillStyle = 'rgba(255,255,255,0.045)';
-      ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.roundRect(cardX, y, cardW, cardH, 16); ctx.fill(); ctx.stroke();
-
-      const img = await loadImageForCanvas(itemImage(p));
-      if (img) {
-        ctx.save();
-        ctx.beginPath(); ctx.roundRect(cardX + 12, y + 12, 104, 128, 10); ctx.clip();
-        ctx.drawImage(img, cardX + 12, y + 12, 104, 128);
-        ctx.restore();
-      }
-      ctx.fillStyle = '#d4af37';
-      ctx.font = '600 13px sans-serif';
-      ctx.fillText(p.Kategori.toUpperCase(), cardX + 130, y + 40);
-      ctx.fillStyle = '#f5f6f8';
-      ctx.font = '600 16px sans-serif';
-      const line1 = (p['Adı'] || '').slice(0, 16);
-      const line2 = (p['Adı'] || '').slice(16, 32);
-      ctx.fillText(line1, cardX + 130, y + 68);
-      if (line2) ctx.fillText(line2, cardX + 130, y + 90);
-
-      // Color swatch
-      ctx.fillStyle = colorToHex(p.Renk);
-      ctx.beginPath(); ctx.arc(cardX + 138, y + 120, 8, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,0.4)';
-      ctx.stroke();
-      ctx.fillStyle = '#a1a7b3';
-      ctx.font = '500 14px sans-serif';
-      ctx.fillText(p.Renk || '—', cardX + 154, y + 125);
-    }
-
-    // Color palette strip & footer
-    ctx.strokeStyle = 'rgba(255,255,255,0.1)';
-    ctx.beginPath(); ctx.moveTo(58, H - 96); ctx.lineTo(W - 58, H - 96); ctx.stroke();
-
-    pcs.forEach((p, idx) => {
-      ctx.fillStyle = colorToHex(p.Renk);
-      ctx.beginPath(); ctx.arc(72 + idx * 32, H - 62, 10, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-      ctx.stroke();
-    });
-
-    ctx.fillStyle = '#8b92a1';
-    ctx.font = '600 16px sans-serif';
-    ctx.textAlign = 'right';
-    ctx.fillText(`KILIK • ${heightCm} CM LOOKBOOK`, W - 58, H - 56);
-    ctx.textAlign = 'left';
-
-    const dataUrl = canvas.toDataURL('image/png');
-    return dataUrl;
-  }
-
-  async function tryAiMannequinImage(itemIds, canvasEl, imgEl, loadingEl) {
-    if (!getGeminiKey()) {
-      toast('AI görsel üretimi için Gemini API anahtarı gerekli. Canvas lookbook hazır!', 'err');
-      return null;
-    }
+    const isModal = targetKey === 'modal';
+    const loading = $(isModal ? 'modal-mq-loading' : 'mq-loading');
+    const aiImg = $(isModal ? 'modal-mannequin-img' : 'ai-mannequin-generated-img');
+    const mount = $(isModal ? 'modal-mq-3d-mount' : 'ai-mq-3d-mount');
     const pcs = itemIds.map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
     const desc = pcs.map((p) => `${p.Renk} ${p.Alt_Kategori || p.Kategori} (${p['Adı']})`).join(', ');
-    const prompt = `Full-body minimalist high-fashion editorial studio photo of a ${state.settings.Boy || 183}cm tall fit Turkish man wearing: ${desc}. Dark matte anthracite studio background, soft crisp lighting, ultra-clean realistic tailoring, no text, no watermarks.`;
+    const prompt = `Full-body minimalist fashion editorial studio photo of a ${state.settings.Boy || 183}cm tall fit man wearing: ${desc}. Dark anthracite studio background, crisp lighting, no text.`;
 
-    loadingEl.classList.remove('hidden');
+    loading.classList.remove('hidden');
     try {
-      const key = getGeminiKey();
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key=${encodeURIComponent(key)}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key=${encodeURIComponent(getGeminiKey())}`;
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1725,37 +2425,37 @@
       });
       const data = await res.json();
       const b64 = data?.predictions?.[0]?.bytesBase64Encoded;
-      if (!b64) throw new Error('API anahtarınız Imagen görsel üretimini desteklemiyor; Canvas lookbook kullanılıyor.');
-      const dataUrl = `data:image/png;base64,${b64}`;
-      imgEl.src = dataUrl;
-      imgEl.classList.remove('hidden');
-      canvasEl.classList.add('hidden');
-      toast('AI sanal manken görseli oluşturuldu!', 'ok');
-      return dataUrl;
+      if (!b64) throw new Error('Bu anahtar Imagen üretimini desteklemiyor; 3D Saydam Manken kullanılıyor.');
+      aiImg.src = `data:image/png;base64,${b64}`;
+      aiImg.classList.remove('hidden');
+      mount.classList.add('hidden');
+      toast('AI foto-manken oluşturuldu!', 'ok');
     } catch (err) {
       toast(err.message, 'err');
-      imgEl.classList.add('hidden');
-      canvasEl.classList.remove('hidden');
-      return null;
     } finally {
-      loadingEl.classList.add('hidden');
+      loading.classList.add('hidden');
     }
+  }
+
+  function captureMannequinPng(targetKey) {
+    const isModal = targetKey === 'modal';
+    const aiImg = $(isModal ? 'modal-mannequin-img' : 'ai-mannequin-generated-img');
+    if (aiImg && !aiImg.classList.contains('hidden') && aiImg.src) return aiImg.src;
+    if (mqInstances[targetKey]) return mqInstances[targetKey].snapshotPng();
+    const c2d = $(isModal ? 'modal-mannequin-canvas' : 'ai-mannequin-canvas');
+    return c2d ? c2d.toDataURL('image/png') : null;
   }
 
   async function saveMannequinToDrive(dataUrl, planId) {
     if (!dataUrl) return;
-    if (!state.settings.gasUrl) {
-      toast('Drive kaydı için Ayarlar > Apps Script URL girin. PNG olarak indirebilirsiniz.', 'err');
-      return;
-    }
+    if (!state.settings.gasUrl) { toast('Drive kaydı için Apps Script URL girin.', 'err'); return; }
     try {
-      const base64 = dataUrl.split(',')[1];
       const res = await gasPost({
         action: 'saveMannequinImage',
         planId: planId || '',
-        imageBase64: base64,
+        imageBase64: dataUrl.split(',')[1],
         imageMime: 'image/png',
-        fileName: `kilik_manken_${todayIso()}_${Date.now()}`
+        fileName: `kilik_3d_manken_${todayIso()}_${Date.now()}`
       });
       if (res.ok) {
         if (planId) {
@@ -1763,13 +2463,9 @@
           if (p) p.AI_Manken_Gorsel_URL = res.imageUrl;
           saveLocal();
         }
-        toast('Manken görseli Drive (04_AI_Kombin_ve_Manken_Gorselleri) klasörüne kaydedildi!', 'ok');
-      } else {
-        throw new Error(res.error || 'Kayıt başarısız');
-      }
-    } catch (err) {
-      toast('Drive kayıt hatası: ' + err.message, 'err');
-    }
+        toast('3D manken görseli Drive’a kaydedildi!', 'ok');
+      } else throw new Error(res.error);
+    } catch (err) { toast('Drive kayıt hatası: ' + err.message, 'err'); }
   }
 
   function downloadDataUrl(dataUrl, filename) {
@@ -1784,29 +2480,20 @@
   async function openMannequinModal(planId, itemIds, title) {
     state.activeModalMqPlanId = planId || null;
     state.activeModalMqItemIds = itemIds || [];
-    $('modal-mq-title').textContent = title || `Manken Üzerinde Gör (${state.settings.Boy || 183} cm)`;
-    $('modal-mannequin-img').classList.add('hidden');
-    $('modal-mannequin-canvas').classList.remove('hidden');
+    state.activeModalMqTitle = title || `3D Saydam Manken (${state.settings.Boy || 183} cm)`;
+    $('modal-mq-title').textContent = state.activeModalMqTitle;
     openModal('modal-mannequin');
-    state.lastModalMqDataUrl = await renderMannequinCanvas($('modal-mannequin-canvas'), itemIds, title);
+    await renderMannequinStage('modal', state.activeModalMqItemIds, state.activeModalMqTitle);
   }
 
   /* ---------- Event Wiring ---------- */
   function bindEvents() {
-    // Navigation
-    document.querySelectorAll('[data-view]').forEach((btn) => {
-      btn.addEventListener('click', () => switchView(btn.dataset.view));
-    });
+    document.querySelectorAll('[data-view]').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
     if ($('btn-dash-open-calendar')) $('btn-dash-open-calendar').onclick = () => switchView('calendar');
     if ($('topbar-sync-btn')) $('topbar-sync-btn').onclick = () => (state.settings.gasUrl ? pullFromDrive(false) : switchView('settings'));
 
-    // Close modals
-    document.querySelectorAll('[data-close]').forEach((btn) => {
-      btn.onclick = () => closeModal(btn.dataset.close);
-    });
-    document.querySelectorAll('.modal-backdrop').forEach((bd) => {
-      bd.addEventListener('click', (e) => { if (e.target === bd) bd.classList.add('hidden'); });
-    });
+    document.querySelectorAll('[data-close]').forEach((btn) => { btn.onclick = () => closeModal(btn.dataset.close); });
+    document.querySelectorAll('.modal-backdrop').forEach((bd) => bd.addEventListener('click', (e) => { if (e.target === bd) bd.classList.add('hidden'); }));
 
     // Wardrobe filters
     $('wardrobe-search').addEventListener('input', (e) => { state.wardrobeFilter.search = e.target.value; renderWardrobe(); });
@@ -1820,13 +2507,39 @@
       };
     });
 
-    // Add Item triggers
+    // Add item
     $('btn-add-item-top').onclick = () => openItemModal(null);
     $('fab-add-item').onclick = () => openItemModal(null);
-    $('item-category').addEventListener('change', (e) => populateSubcategories(e.target.value));
+    $('item-category').addEventListener('change', (e) => { populateSubcategories(e.target.value); saveItemDraft(); });
+    $('item-season').addEventListener('change', syncConditionChipsFromFields);
+    $('item-style').addEventListener('change', syncConditionChipsFromFields);
     $('form-item').addEventListener('submit', handleItemSubmit);
 
-    // Item source tabs
+    // Condition chips
+    document.querySelectorAll('#cond-weather-chips .cond-chip').forEach((btn) => {
+      btn.onclick = () => {
+        if (btn.dataset.condWeather) {
+          $('item-season').value = btn.dataset.condWeather;
+          document.querySelectorAll('#cond-weather-chips [data-cond-weather]').forEach((b) => b.classList.toggle('active', b === btn));
+        } else if (btn.dataset.condTag) {
+          btn.classList.toggle('active');
+          const curTags = $('item-ai-tags').value.split(',').map((s) => s.trim()).filter(Boolean);
+          const idx = curTags.findIndex((t) => t.toLowerCase() === btn.dataset.condTag);
+          if (btn.classList.contains('active') && idx === -1) curTags.push(btn.dataset.condTag);
+          if (!btn.classList.contains('active') && idx !== -1) curTags.splice(idx, 1);
+          $('item-ai-tags').value = curTags.join(', ');
+        }
+        saveItemDraft();
+      };
+    });
+    document.querySelectorAll('#cond-occasion-chips .cond-chip').forEach((btn) => {
+      btn.onclick = () => {
+        $('item-style').value = btn.dataset.condStyle;
+        document.querySelectorAll('#cond-occasion-chips .cond-chip').forEach((b) => b.classList.toggle('active', b === btn));
+        saveItemDraft();
+      };
+    });
+
     document.querySelectorAll('#item-source-tabs .seg-btn').forEach((btn) => {
       btn.onclick = () => {
         document.querySelectorAll('#item-source-tabs .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
@@ -1834,42 +2547,51 @@
       };
     });
 
-    // Item image upload & camera
+    // Camera / Gallery with input value reset & automatic AI recognition
     $('item-upload-zone').onclick = () => $('item-img-input').click();
     $('btn-item-gallery').onclick = () => $('item-img-input').click();
-    $('btn-item-camera').onclick = () => $('item-camera-input').click();
-    const handleFile = async (file, target) => {
+    $('btn-item-camera').onclick = () => { saveItemDraft(); $('item-camera-input').click(); };
+
+    const handleFile = async (inputEl, file, target) => {
+      if (inputEl) inputEl.value = ''; // Allow capturing consecutive photos with same filename on Android!
       if (!file || !file.type.startsWith('image/')) return;
       try {
+        if (target === 'item') setAiBanner('Fotoğraf sıkıştırılıyor (düşük bellek modu)...', '');
         const res = await compressImageFile(file);
         if (target === 'item') {
           state.pendingItemImage = res;
           $('item-img-preview').src = res.dataUrl;
           $('item-img-preview').classList.remove('hidden');
           $('item-upload-placeholder').classList.add('hidden');
-          $('item-compress-info').textContent = `${res.w}×${res.h}px · ~${res.kb} KB sıkıştırıldı`;
+          $('item-compress-info').textContent = `${res.w}×${res.h}px · ~${res.kb} KB`;
+          if (res.detectedColor && !$('item-color').value) $('item-color').value = res.detectedColor;
+          await runAiAutoTag(true);
         } else {
           state.pendingShopImage = res;
           $('shop-img-preview').src = res.dataUrl;
           $('shop-img-preview').classList.remove('hidden');
           $('shop-upload-placeholder').classList.add('hidden');
+          if (res.detectedColor && !$('shop-color').value) $('shop-color').value = res.detectedColor;
         }
-      } catch (err) { toast(err.message, 'err'); }
+      } catch (err) {
+        toast('Fotoğraf işlenemedi: ' + err.message, 'err');
+        if (target === 'item') setAiBanner('Fotoğraf okunamadı. Tekrar deneyin.', 'warn');
+      }
     };
-    $('item-img-input').onchange = (e) => handleFile(e.target.files[0], 'item');
-    $('item-camera-input').onchange = (e) => handleFile(e.target.files[0], 'item');
-    $('shop-upload-zone').onclick = () => $('shop-img-input').click();
-    $('shop-img-input').onchange = (e) => handleFile(e.target.files[0], 'shop');
 
-    // Clipboard paste (Ctrl+V screenshot)
+    $('item-img-input').onchange = (e) => handleFile(e.target, e.target.files[0], 'item');
+    $('item-camera-input').onchange = (e) => handleFile(e.target, e.target.files[0], 'item');
+    $('shop-upload-zone').onclick = () => $('shop-img-input').click();
+    $('shop-img-input').onchange = (e) => handleFile(e.target, e.target.files[0], 'shop');
+
     document.addEventListener('paste', (e) => {
       const items = e.clipboardData && e.clipboardData.items;
       if (!items) return;
       for (const it of items) {
         if (it.type && it.type.startsWith('image/')) {
           const file = it.getAsFile();
-          if (!$('modal-item').classList.contains('hidden')) handleFile(file, 'item');
-          else if (state.activeView === 'ai' && $('ai-panel-shop').classList.contains('active')) handleFile(file, 'shop');
+          if (!$('modal-item').classList.contains('hidden')) handleFile(null, file, 'item');
+          else if (state.activeView === 'ai' && $('ai-panel-shop').classList.contains('active')) handleFile(null, file, 'shop');
           break;
         }
       }
@@ -1879,7 +2601,6 @@
       const meta = await fetchProductMeta($('item-src-url').value.trim());
       if (meta) {
         if (meta.title) $('item-name').value = meta.title;
-        if (meta.price) $('item-price').value = meta.price;
         if (meta.image) {
           $('item-img-preview').src = meta.image;
           $('item-img-preview').classList.remove('hidden');
@@ -1888,19 +2609,27 @@
         toast('Ürün bilgileri getirildi!', 'ok');
       }
     };
-    $('btn-item-ai-tag').onclick = runAiAutoTag;
+    $('btn-item-ai-tag').onclick = () => runAiAutoTag(false);
 
-    // Calendar navigation
+    // Calendar
     $('btn-week-prev').onclick = () => { state.weekOffset--; renderCalendar(); };
     $('btn-week-next').onclick = () => { state.weekOffset++; renderCalendar(); };
     $('btn-week-today').onclick = () => { state.weekOffset = 0; renderCalendar(); };
-    $('btn-cal-ai-week').onclick = () => { switchView('ai'); };
+    $('btn-cal-fill-week').onclick = fillEntireWeek;
     $('form-plan').addEventListener('submit', handlePlanSubmit);
     $('btn-plan-ai-fill').onclick = () => {
-      const c = generateLocalCombo($('plan-event-name').value, $('plan-date').value);
+      const exclude = [[...state.selectedPlanItemIds].sort().join('|')];
+      const c = pickOutfitForDay({
+        dateIso: $('plan-date').value,
+        occasionText: $('plan-event-name').value,
+        usedTopIds: [],
+        usedBottomHistory: [],
+        sameDayIds: [],
+        excludedSignatures: exclude
+      });
       state.selectedPlanItemIds = new Set(c.itemIds);
       renderPlanPicker();
-      toast('Aktif & temiz parçalardan öneri dolduruldu.', 'ok');
+      toast('Aktif & temiz parçalardan alternatif önerildi.', 'ok');
     };
     $('btn-confirm-worn').onclick = confirmWorn;
 
@@ -1910,20 +2639,15 @@
         document.querySelectorAll('#ai-subtabs .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
         document.querySelectorAll('.ai-panel').forEach((p) => p.classList.remove('active'));
         $('ai-panel-' + btn.dataset.aitab).classList.add('active');
-        if (btn.dataset.aitab === 'mannequin') {
-          renderMannequinCanvas($('ai-mannequin-canvas'), [...state.selectedMqItemIds], 'Kılık Studio Kombini').then((d) => { state.lastMqDataUrl = d; });
-        }
+        if (btn.dataset.aitab === 'mannequin') renderAiView();
       };
     });
-    document.querySelectorAll('[data-prompt]').forEach((chip) => {
-      chip.onclick = () => { $('ai-combo-prompt').value = chip.dataset.prompt; };
-    });
+    document.querySelectorAll('[data-prompt]').forEach((chip) => { chip.onclick = () => { $('ai-combo-prompt').value = chip.dataset.prompt; }; });
     $('btn-ai-generate-combo').onclick = runAiCombo;
     $('btn-shop-fetch').onclick = async () => {
       const meta = await fetchProductMeta($('shop-url').value.trim());
       if (meta) {
         if (meta.title) $('shop-name').value = meta.title;
-        if (meta.price) $('shop-price').value = meta.price;
         if (meta.image) {
           $('shop-img-preview').src = meta.image;
           $('shop-img-preview').classList.remove('hidden');
@@ -1934,38 +2658,29 @@
     };
     $('btn-shop-score').onclick = runShoppingScorer;
 
-    // Mannequin AI panel buttons
-    $('btn-mq-render').onclick = async () => {
-      $('ai-mannequin-generated-img').classList.add('hidden');
-      $('ai-mannequin-canvas').classList.remove('hidden');
-      state.lastMqDataUrl = await renderMannequinCanvas($('ai-mannequin-canvas'), [...state.selectedMqItemIds], 'Kılık Studio Kombini');
-      toast('Manken panosu yenilendi.', 'ok');
-    };
-    $('btn-mq-ai-tryon').onclick = async () => {
-      const url = await tryAiMannequinImage([...state.selectedMqItemIds], $('ai-mannequin-canvas'), $('ai-mannequin-generated-img'), $('mq-loading'));
-      if (url) state.lastMqDataUrl = url;
-    };
-    $('btn-mq-save-drive').onclick = async () => {
-      const d = state.lastMqDataUrl || $('ai-mannequin-canvas').toDataURL('image/png');
-      await saveMannequinToDrive(d, '');
-    };
+    // 3D Mannequin HUD presets
+    document.querySelectorAll('[data-mqcam]').forEach((btn) => {
+      btn.onclick = () => {
+        const tgt = btn.dataset.target;
+        const hud = btn.closest('.mq-hud');
+        if (hud) hud.querySelectorAll('.hud-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        if (mqInstances[tgt]) mqInstances[tgt].setCameraPreset(btn.dataset.mqcam);
+      };
+    });
+
+    $('btn-mq-render').onclick = () => renderMannequinStage('ai', [...state.selectedMqItemIds], 'Kılık 3D Kombini');
+    $('btn-mq-ai-tryon').onclick = () => tryAiMannequinPhoto('ai', [...state.selectedMqItemIds]);
+    $('btn-mq-save-drive').onclick = () => saveMannequinToDrive(captureMannequinPng('ai'), '');
     $('btn-mq-download').onclick = () => {
-      const d = state.lastMqDataUrl || $('ai-mannequin-canvas').toDataURL('image/png');
-      downloadDataUrl(d, `kilik-manken-${todayIso()}.png`);
+      const png = captureMannequinPng('ai');
+      if (png) downloadDataUrl(png, `kilik-3d-manken-${todayIso()}.png`);
     };
 
-    // Modal mannequin buttons
-    $('btn-modal-mq-ai').onclick = async () => {
-      const url = await tryAiMannequinImage(state.activeModalMqItemIds, $('modal-mannequin-canvas'), $('modal-mannequin-img'), $('modal-mq-loading'));
-      if (url) state.lastModalMqDataUrl = url;
-    };
-    $('btn-modal-mq-save').onclick = async () => {
-      const d = state.lastModalMqDataUrl || $('modal-mannequin-canvas').toDataURL('image/png');
-      await saveMannequinToDrive(d, state.activeModalMqPlanId);
-    };
+    $('btn-modal-mq-ai').onclick = () => tryAiMannequinPhoto('modal', state.activeModalMqItemIds);
+    $('btn-modal-mq-save').onclick = () => saveMannequinToDrive(captureMannequinPng('modal'), state.activeModalMqPlanId);
     $('btn-modal-mq-download').onclick = () => {
-      const d = state.lastModalMqDataUrl || $('modal-mannequin-canvas').toDataURL('image/png');
-      downloadDataUrl(d, `kilik-kombin-${todayIso()}.png`);
+      const png = captureMannequinPng('modal');
+      if (png) downloadDataUrl(png, `kilik-3d-kombin-${todayIso()}.png`);
     };
 
     // Settings
@@ -1975,6 +2690,35 @@
       inp.type = show ? 'text' : 'password';
       $('btn-toggle-key-vis').textContent = show ? 'Gizle' : 'Göster';
     };
+    $('set-theme').addEventListener('change', (e) => applyTheme(e.target.value));
+    $('set-gemini-key').addEventListener('input', (e) => {
+      state.settings.Gemini_API_Anahtari = e.target.value.trim();
+      updateGeminiKeyHint();
+    });
+    $('btn-test-gemini-key').onclick = async () => {
+      state.settings.Gemini_API_Anahtari = $('set-gemini-key').value.trim();
+      state.settings.geminiModel = $('set-gemini-model').value;
+      updateGeminiKeyHint();
+      if (!isLikelyValidGeminiKey(state.settings.Gemini_API_Anahtari)) {
+        toast('Geçersiz anahtar: Google AI Studio anahtarı "AIzaSy..." ile başlamalı.', 'err');
+        return;
+      }
+      const btn = $('btn-test-gemini-key');
+      btn.disabled = true;
+      btn.textContent = 'Test ediliyor...';
+      try {
+        await callGemini([{ text: 'Sadece "OK" yaz.' }], false);
+        toast('Gemini API anahtarı çalışıyor!', 'ok');
+        if ($('gemini-key-badge')) { $('gemini-key-badge').textContent = 'Çalışıyor ✓'; $('gemini-key-badge').className = 'badge badge-ok'; }
+      } catch (err) {
+        toast('Gemini test hatası: ' + err.message, 'err');
+        if ($('gemini-key-badge')) { $('gemini-key-badge').textContent = 'Hatalı'; $('gemini-key-badge').className = 'badge badge-danger'; }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'API Anahtarını Test Et';
+      }
+    };
+
     $('btn-set-save').onclick = async () => {
       const prevCity = state.settings.Sehir;
       state.settings.gasUrl = $('set-gas-url').value.trim();
@@ -1985,24 +2729,22 @@
       state.settings.Tema = $('set-theme').value;
       applyTheme(state.settings.Tema);
       saveLocal();
-
+      updateGeminiKeyHint();
       if (state.settings.Sehir !== prevCity) {
         const geo = await geocodeCity(state.settings.Sehir);
         if (geo) { state.settings.lat = geo.lat; state.settings.lon = geo.lon; saveLocal(); }
         fetchWeather(true);
       }
       if (state.settings.gasUrl) {
-        try {
-          await gasPost({
-            action: 'saveSettings',
-            settings: {
-              Gemini_API_Anahtari: state.settings.Gemini_API_Anahtari,
-              Sehir: state.settings.Sehir,
-              Boy: state.settings.Boy,
-              Tema: state.settings.Tema
-            }
-          });
-        } catch (err) {}
+        queueDriveTask(() => gasPost({
+          action: 'saveSettings',
+          settings: {
+            Gemini_API_Anahtari: state.settings.Gemini_API_Anahtari,
+            Sehir: state.settings.Sehir,
+            Boy: state.settings.Boy,
+            Tema: state.settings.Tema
+          }
+        }).catch(() => {}));
       }
       toast('Ayarlar kaydedildi.', 'ok');
       renderAiView();
@@ -2018,7 +2760,7 @@
         await pullFromDrive(false);
       } catch (err) {
         state.isGasConnected = false;
-        updateSyncBadges(false, 'Hata');
+        updateSyncBadges(false, 'Hata', false);
         toast('Bağlantı kurulamadı: ' + err.message, 'err');
       }
     };
@@ -2040,6 +2782,7 @@
     $('btn-import-json').onclick = () => $('import-json-input').click();
     $('import-json-input').onchange = (e) => {
       const file = e.target.files[0];
+      e.target.value = '';
       if (!file) return;
       const r = new FileReader();
       r.onload = () => {
@@ -2049,13 +2792,13 @@
           if (Array.isArray(parsed.plans)) state.plans = parsed.plans;
           saveLocal();
           renderAll();
-          toast('JSON yedeği başarıyla yüklendi.', 'ok');
+          toast('JSON yedeği yüklendi.', 'ok');
         } catch (err) { toast('Geçersiz JSON dosyası.', 'err'); }
       };
       r.readAsText(file);
     };
     $('btn-reset-demo').onclick = () => {
-      if (!confirm('Mevcut yerel veriler silinip demo gardırop geri yüklenecek. Onaylıyor musunuz?')) return;
+      if (!confirm('Yerel veriler silinip demo gardırop yüklenecek. Onaylıyor musunuz?')) return;
       const demo = buildDemoData();
       state.items = demo.items;
       state.plans = demo.plans;
@@ -2065,11 +2808,13 @@
     };
   }
 
-  /* ---------- Service Worker ---------- */
+  /* ---------- Service Worker (auto-update) ---------- */
   function registerSw() {
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js').catch(() => {});
+        navigator.serviceWorker.register('./sw.js').then((reg) => {
+          reg.update().catch(() => {});
+        }).catch(() => {});
       });
     }
   }
