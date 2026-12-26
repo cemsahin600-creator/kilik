@@ -1847,14 +1847,17 @@ textarea { resize: vertical; }
   background: rgba(18, 20, 26, 0.96);
   color: #f5f6f8;
   border: 1px solid var(--border-strong);
-  padding: 10px 16px;
-  border-radius: 999px;
-  font-size: 0.85rem;
+  padding: 11px 16px;
+  border-radius: 16px;
+  font-size: 0.84rem;
   font-weight: 500;
+  line-height: 1.42;
   box-shadow: var(--shadow);
   animation: fadeIn 0.18s ease;
   pointer-events: auto;
-  max-width: 92vw;
+  max-width: min(440px, 92vw);
+  word-break: break-word;
+  overflow-wrap: anywhere;
   text-align: center;
 }
 [data-theme="light"] .toast {

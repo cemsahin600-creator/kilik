@@ -828,27 +828,41 @@
       applyGarmentLayer(ctx, baseImg, W, H, [MQ_MASKS.trousersLeft, MQ_MASKS.trousersRight], bFab, colorToHex(bottom.Renk), 0.88);
     }
 
-    // Subtle shoe color tint (exact real shoe photo always visible in Seçili Parçalar strip below!)
+    // Pixel-exact shoe recolor (matches ONLY warm brown leather pixels on base mannequin — zero box artifacts!)
     if (shoe) {
-      const shHex = colorToHex(shoe.Renk);
-      ctx.save();
-      [MQ_MASKS.shoeLeft, MQ_MASKS.shoeRight].forEach((poly) => {
-        ctx.save();
-        traceMask(ctx, poly, W, H);
-        ctx.clip();
-        ctx.globalCompositeOperation = 'color';
-        ctx.globalAlpha = 0.78;
-        ctx.fillStyle = shHex;
-        ctx.fillRect(0, 0, W, H);
-        if (['#f1f3f6', '#e7dfd0', '#e5dccb'].includes(shHex.toLowerCase())) {
-          ctx.globalCompositeOperation = 'screen';
-          ctx.globalAlpha = 0.45;
-          ctx.fillStyle = '#ffffff';
-          ctx.fillRect(0, 0, W, H);
+      const shRgb = hexToRgb(colorToHex(shoe.Renk));
+      const x0 = Math.floor(W * 0.31);
+      const y0 = Math.floor(H * 0.865);
+      const rw = Math.floor(W * 0.34);
+      const rh = Math.floor(H * 0.09);
+      const imgData = ctx.getImageData(x0, y0, rw, rh);
+      const d = imgData.data;
+      const isWhiteShoe = (shRgb.r + shRgb.g + shRgb.b) / 3 > 205;
+      for (let i = 0; i < d.length; i += 4) {
+        const r = d[i], g = d[i + 1], b = d[i + 2];
+        // Brown leather on mannequin has strong red/green warmth over blue (pedestal & background are neutral dark gray)
+        const warmth = r - b;
+        if (warmth > 14 && r > 36 && r > g - 4) {
+          const strength = Math.min(1, (warmth - 14) / 28);
+          const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+          let nr, ng, nb;
+          if (isWhiteShoe) {
+            const bright = Math.min(248, Math.round(145 + lum * 135));
+            nr = Math.round(bright * (shRgb.r / 245));
+            ng = Math.round(bright * (shRgb.g / 245));
+            nb = Math.round(bright * (shRgb.b / 245));
+          } else {
+            const shade = 0.35 + lum * 1.15;
+            nr = Math.min(255, Math.round(shRgb.r * shade));
+            ng = Math.min(255, Math.round(shRgb.g * shade));
+            nb = Math.min(255, Math.round(shRgb.b * shade));
+          }
+          d[i] = Math.round(r * (1 - strength) + nr * strength);
+          d[i + 1] = Math.round(g * (1 - strength) + ng * strength);
+          d[i + 2] = Math.round(b * (1 - strength) + nb * strength);
         }
-        ctx.restore();
-      });
-      ctx.restore();
+      }
+      ctx.putImageData(imgData, x0, y0);
     }
   }
 
@@ -943,48 +957,71 @@ CRITICAL RULES:
 
       parts.unshift({ text: prompt });
 
-      const modelsToTry = ['gemini-2.5-flash-image-preview', 'gemini-2.0-flash-exp-image-generation'];
+      // Dynamically discover active Gemini image-generation models on generativelanguage.googleapis.com
+      let modelsToTry = [];
+      try {
+        if (!state._discoveredImgModels) {
+          const listRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}&pageSize=100`);
+          const listData = await listRes.json().catch(() => ({}));
+          if (listRes.ok && Array.isArray(listData.models)) {
+            const imgModels = listData.models
+              .filter((m) => {
+                const n = String(m.name || '').toLowerCase();
+                const methods = m.supportedGenerationMethods || [];
+                return methods.includes('generateContent') && (n.includes('image') || n.includes('banana'));
+              })
+              .map((m) => String(m.name).replace(/^models\//, ''));
+            imgModels.sort((a, b) => {
+              const score = (x) => (x.includes('3.') || x.includes('3-') ? 30 : (x.includes('2.5') ? 20 : 10)) + (x.includes('flash') ? 5 : 0);
+              return score(b) - score(a);
+            });
+            state._discoveredImgModels = imgModels;
+          }
+        }
+        modelsToTry = state._discoveredImgModels ? [...state._discoveredImgModels] : [];
+      } catch (ignore) {}
+
+      // Fallback active model names on Gemini Developer API (never hit disabled Agent Platform API)
+      ['gemini-2.5-flash-image', 'gemini-3.1-flash-image-preview', 'gemini-3-pro-image-preview', 'gemini-2.0-flash-exp-image-generation'].forEach((m) => {
+        if (!modelsToTry.includes(m)) modelsToTry.push(m);
+      });
+
       let generatedDataUrl = null;
       let lastErr = null;
 
       for (const m of modelsToTry) {
-        const imgEndpoints = [
-          `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(key)}`
-        ];
-        if (key.startsWith('AQ.')) {
-          imgEndpoints.push(`https://aiplatform.googleapis.com/v1/publishers/google/models/${m}:generateContent?key=${encodeURIComponent(key)}`);
-        }
-        for (const url of imgEndpoints) {
-          try {
-            const res = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                contents: [{ role: 'user', parts }],
-                generationConfig: { responseModalities: ['IMAGE', 'TEXT'] }
-              })
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok || data.error) {
-              lastErr = (data.error && data.error.message) || (`HTTP ${res.status}`);
-              continue;
-            }
-            const respParts = data.candidates?.[0]?.content?.parts || [];
-            const imgPart = respParts.find((p) => p.inlineData || p.inline_data);
-            if (imgPart) {
-              const idata = imgPart.inlineData || imgPart.inline_data;
-              generatedDataUrl = `data:${idata.mimeType || idata.mime_type || 'image/png'};base64,${idata.data}`;
-              break;
-            }
-          } catch (err) {
-            lastErr = err.message;
+        try {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(key)}`;
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts }],
+              generationConfig: { responseModalities: ['IMAGE', 'TEXT'] }
+            })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || data.error) {
+            lastErr = (data.error && data.error.message) || (`HTTP ${res.status}`);
+            continue;
           }
+          const respParts = data.candidates?.[0]?.content?.parts || [];
+          const imgPart = respParts.find((p) => p.inlineData || p.inline_data);
+          if (imgPart) {
+            const idata = imgPart.inlineData || imgPart.inline_data;
+            generatedDataUrl = `data:${idata.mimeType || idata.mime_type || 'image/png'};base64,${idata.data}`;
+            break;
+          }
+        } catch (err) {
+          lastErr = err.message;
         }
-        if (generatedDataUrl) break;
       }
 
       if (!generatedDataUrl) {
-        throw new Error(lastErr || 'Görsel üretim modeli bu API anahtarında etkin değil; Anlık Önizleme kullanılıyor.');
+        const cleanMsg = /quota|billing|limit:\s*0/i.test(String(lastErr || ''))
+          ? 'Görsel üretim modeli için hesabınızda aktif kota/faturalandırma bulunmuyor; Anlık Önizleme kullanabilirsiniz.'
+          : (lastErr ? String(lastErr).slice(0, 180) : 'Bu API anahtarında görsel üretim modeli aktif değil.');
+        throw new Error(cleanMsg);
       }
 
       state.aiGeneratedUrls[targetKey] = generatedDataUrl;
