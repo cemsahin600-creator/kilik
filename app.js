@@ -278,7 +278,7 @@
   }
 
   function isLikelyValidGeminiKey(key) {
-    return /^AIza[A-Za-z0-9_-]{20,}$/.test(String(key || '').trim());
+    return String(key || '').trim().length > 0;
   }
 
   function getGeminiKey() { return (state.settings.Gemini_API_Anahtari || '').trim(); }
@@ -412,16 +412,11 @@
     const hint = $('gemini-key-hint');
     if (!key) {
       if (badge) { badge.textContent = 'Girilmedi'; badge.className = 'badge badge-warn'; }
-      if (hint) hint.innerHTML = 'Ücretsiz anahtar: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" class="text-link">aistudio.google.com/apikey</a> (her zaman <code>AIzaSy...</code> ile başlar).';
+      if (hint) hint.innerHTML = 'API anahtarı: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" class="text-link">aistudio.google.com/apikey</a> (<code>AIzaSy...</code> veya <code>AQ....</code>).';
       return;
     }
-    if (isLikelyValidGeminiKey(key)) {
-      if (badge) { badge.textContent = 'Format Uygun'; badge.className = 'badge badge-ok'; }
-      if (hint) hint.innerHTML = 'Anahtar formatı doğru görünüyor. Doğrulamak için <strong>API Anahtarını Test Et</strong> butonuna basın.';
-    } else {
-      if (badge) { badge.textContent = 'Geçersiz Format'; badge.className = 'badge badge-danger'; }
-      if (hint) hint.innerHTML = '⚠ Bu anahtar <code>AIzaSy...</code> ile başlamıyor. <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" class="text-link">AI Studio’dan</a> yeni anahtar alın.';
-    }
+    if (badge) { badge.textContent = 'Girildi'; badge.className = 'badge badge-ok'; }
+    if (hint) hint.innerHTML = 'Anahtar kaydedildi. Canlı bağlantı kontrolü için <strong>API Anahtarını Test Et</strong> butonuna basın.';
   }
 
   /* ---------- GAS Client ---------- */
@@ -633,18 +628,39 @@
   async function callGemini(parts, expectJson) {
     const key = getGeminiKey();
     if (!key) throw new Error('Gemini API anahtarı girilmemiş.');
-    if (!isLikelyValidGeminiKey(key)) throw new Error('Geçersiz Gemini API anahtarı formatı (AIzaSy... ile başlamalı).');
     const model = state.settings.geminiModel || 'gemini-2.5-flash';
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { temperature: 0.4, ...(expectJson ? { responseMimeType: 'application/json' } : {}) } })
+    const bodyStr = JSON.stringify({
+      contents: [{ role: 'user', parts }],
+      generationConfig: { temperature: 0.4, ...(expectJson ? { responseMimeType: 'application/json' } : {}) }
     });
-    const data = await res.json();
-    if (!res.ok || data.error) throw new Error((data.error && data.error.message) || ('Gemini HTTP ' + res.status));
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    return expectJson ? JSON.parse(text.replace(/```json|```/g, '').trim()) : text;
+    const endpoints = [
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`
+    ];
+    if (key.startsWith('AQ.')) {
+      endpoints.push(`https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`);
+    }
+
+    let lastErr = null;
+    for (let i = 0; i < endpoints.length; i++) {
+      try {
+        const res = await fetch(endpoints[i], {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: bodyStr
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && !data.error) {
+          const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          return expectJson ? JSON.parse(text.replace(/```json|```/g, '').trim()) : text;
+        }
+        lastErr = (data.error && data.error.message) || (`Gemini HTTP ${res.status}`);
+        // Retry on Vertex Express endpoint only for auth/format errors on AQ. keys
+        if (![400, 401, 403].includes(res.status)) break;
+      } catch (err) {
+        lastErr = err.message;
+      }
+    }
+    throw new Error(lastErr || 'Gemini isteği başarısız.');
   }
 
   /* ---------- Dual-Layer Fixed 3/4 Mannequin Engine ---------- */
@@ -868,11 +884,7 @@
   async function runRealisticAiTryOn(targetKey, itemIds, planId) {
     const key = getGeminiKey();
     if (!key) {
-      toast('Gerçekçi AI ile Giydir için Ayarlar ekranından AIzaSy... Gemini API anahtarı girin.', 'err');
-      return;
-    }
-    if (!isLikelyValidGeminiKey(key)) {
-      toast('Gemini API anahtarınız AIzaSy... ile başlamıyor. Ayarlar > Gemini API kısmından güncelleyin.', 'err');
+      toast('Gerçekçi AI ile Giydir için Ayarlar ekranından Gemini API anahtarı girin.', 'err');
       return;
     }
     const pcs = (itemIds || []).map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
@@ -925,31 +937,39 @@ CRITICAL RULES:
       let lastErr = null;
 
       for (const m of modelsToTry) {
-        try {
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(key)}`;
-          const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ role: 'user', parts }],
-              generationConfig: { responseModalities: ['IMAGE', 'TEXT'] }
-            })
-          });
-          const data = await res.json();
-          if (!res.ok || data.error) {
-            lastErr = (data.error && data.error.message) || (`HTTP ${res.status}`);
-            continue;
-          }
-          const respParts = data.candidates?.[0]?.content?.parts || [];
-          const imgPart = respParts.find((p) => p.inlineData || p.inline_data);
-          if (imgPart) {
-            const idata = imgPart.inlineData || imgPart.inline_data;
-            generatedDataUrl = `data:${idata.mimeType || idata.mime_type || 'image/png'};base64,${idata.data}`;
-            break;
-          }
-        } catch (err) {
-          lastErr = err.message;
+        const imgEndpoints = [
+          `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(key)}`
+        ];
+        if (key.startsWith('AQ.')) {
+          imgEndpoints.push(`https://aiplatform.googleapis.com/v1/publishers/google/models/${m}:generateContent?key=${encodeURIComponent(key)}`);
         }
+        for (const url of imgEndpoints) {
+          try {
+            const res = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [{ role: 'user', parts }],
+                generationConfig: { responseModalities: ['IMAGE', 'TEXT'] }
+              })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.error) {
+              lastErr = (data.error && data.error.message) || (`HTTP ${res.status}`);
+              continue;
+            }
+            const respParts = data.candidates?.[0]?.content?.parts || [];
+            const imgPart = respParts.find((p) => p.inlineData || p.inline_data);
+            if (imgPart) {
+              const idata = imgPart.inlineData || imgPart.inline_data;
+              generatedDataUrl = `data:${idata.mimeType || idata.mime_type || 'image/png'};base64,${idata.data}`;
+              break;
+            }
+          } catch (err) {
+            lastErr = err.message;
+          }
+        }
+        if (generatedDataUrl) break;
       }
 
       if (!generatedDataUrl) {
@@ -1450,8 +1470,7 @@ CRITICAL RULES:
     const ind = $('ai-mode-indicator');
     const key = getGeminiKey();
     if (ind) {
-      if (isLikelyValidGeminiKey(key)) ind.innerHTML = `● Gemini API aktif (<strong>${escapeHtml(state.settings.geminiModel)}</strong>) · Boy: ${escapeHtml(state.settings.Boy || 183)} cm`;
-      else if (key) ind.innerHTML = `⚠ API anahtarı <code>AIzaSy...</code> formatında değil — Ayarlar'dan güncelleyin.`;
+      if (key) ind.innerHTML = `● Gemini API aktif (<strong>${escapeHtml(state.settings.geminiModel)}</strong>) · Boy: ${escapeHtml(state.settings.Boy || 183)} cm`;
       else ind.innerHTML = '○ Gemini anahtarı yok — Anlık Önizleme &amp; yerel akıllı öneri aktif.';
     }
     if ($('mq-height-badge')) $('mq-height-badge').textContent = `${state.settings.Boy || 183} cm`;
@@ -1904,8 +1923,7 @@ CRITICAL RULES:
   async function runAiAutoTag(silentNoKey) {
     if (!state.pendingItemImage) { if (!silentNoKey) toast('Önce bir kıyafet fotoğrafı yükleyin.', 'err'); return; }
     const key = getGeminiKey();
-    if (!key) { setAiBanner('Renk otomatik algılandı. İsim/kategori için Ayarlar’dan AIzaSy... anahtarı ekleyin.', 'warn'); return; }
-    if (!isLikelyValidGeminiKey(key)) { setAiBanner('API anahtarınız AIzaSy... ile başlamıyor. Renk otomatik dolduruldu.', 'warn'); return; }
+    if (!key) { setAiBanner('Renk otomatik algılandı. İsim/kategori için Ayarlar’dan Gemini API anahtarı ekleyin.', 'warn'); return; }
     const btn = $('btn-item-ai-tag');
     btn.disabled = true;
     setAiBanner('AI fotoğrafı inceliyor — kategori, renk ve isim dolduruluyor...', '');
@@ -2183,15 +2201,18 @@ CRITICAL RULES:
       state.settings.Gemini_API_Anahtari = $('set-gemini-key').value.trim();
       state.settings.geminiModel = $('set-gemini-model').value;
       updateGeminiKeyHint();
-      if (!isLikelyValidGeminiKey(state.settings.Gemini_API_Anahtari)) { toast('Geçersiz anahtar formatı (AIzaSy... gerekli).', 'err'); return; }
+      if (!state.settings.Gemini_API_Anahtari) { toast('Lütfen önce bir API anahtarı girin.', 'err'); return; }
       const btn = $('btn-test-gemini-key');
       btn.disabled = true; btn.textContent = 'Test ediliyor...';
       try {
         await callGemini([{ text: 'OK yaz.' }], false);
-        toast('Gemini API anahtarı çalışıyor!', 'ok');
+        toast('Gemini API anahtarı çalışıyor (200 OK)!', 'ok');
         if ($('gemini-key-badge')) { $('gemini-key-badge').textContent = 'Çalışıyor ✓'; $('gemini-key-badge').className = 'badge badge-ok'; }
+        if ($('gemini-key-hint')) $('gemini-key-hint').innerHTML = '✓ Google API bağlantısı doğrulandı (200 OK).';
       } catch (err) {
         toast('Test hatası: ' + err.message, 'err');
+        if ($('gemini-key-badge')) { $('gemini-key-badge').textContent = 'Hatalı'; $('gemini-key-badge').className = 'badge badge-danger'; }
+        if ($('gemini-key-hint')) $('gemini-key-hint').textContent = '⚠ API yanıtı: ' + err.message;
       } finally { btn.disabled = false; btn.textContent = 'API Anahtarını Test Et'; }
     };
     $('btn-set-save').onclick = async () => {
