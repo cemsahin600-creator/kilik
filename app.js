@@ -101,7 +101,7 @@
     settings: {
       gasUrl: '',
       Gemini_API_Anahtari: '',
-      geminiModel: 'gemini-2.5-flash',
+      geminiModel: 'gemini-3.5-flash-lite',
       Sehir: 'İstanbul/Sultanbeyli',
       lat: 40.9607,
       lon: 29.2707,
@@ -343,6 +343,9 @@
     try {
       const savedSet = localStorage.getItem(STORAGE_KEYS.SETTINGS);
       if (savedSet) state.settings = Object.assign({}, state.settings, JSON.parse(savedSet));
+      if (!state.settings.geminiModel || state.settings.geminiModel === 'gemini-2.5-flash' || state.settings.geminiModel === 'gemini-1.5-flash') {
+        state.settings.geminiModel = 'gemini-3.5-flash-lite';
+      }
       const savedItems = localStorage.getItem(STORAGE_KEYS.ITEMS);
       const savedPlans = localStorage.getItem(STORAGE_KEYS.PLANS);
       if (savedItems) {
@@ -628,37 +631,45 @@
   async function callGemini(parts, expectJson) {
     const key = getGeminiKey();
     if (!key) throw new Error('Gemini API anahtarı girilmemiş.');
-    const model = state.settings.geminiModel || 'gemini-2.5-flash';
+    const preferredModel = state.settings.geminiModel || 'gemini-3.5-flash-lite';
+    const modelsToTry = preferredModel === 'gemini-3.5-flash-lite'
+      ? [preferredModel]
+      : [preferredModel, 'gemini-3.5-flash-lite'];
     const bodyStr = JSON.stringify({
       contents: [{ role: 'user', parts }],
       generationConfig: { temperature: 0.4, ...(expectJson ? { responseMimeType: 'application/json' } : {}) }
     });
-    const endpoints = [
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`
-    ];
-    if (key.startsWith('AQ.')) {
-      endpoints.push(`https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`);
-    }
 
     let lastErr = null;
-    for (let i = 0; i < endpoints.length; i++) {
-      try {
-        const res = await fetch(endpoints[i], {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: bodyStr
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && !data.error) {
-          const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-          return expectJson ? JSON.parse(text.replace(/```json|```/g, '').trim()) : text;
-        }
-        lastErr = (data.error && data.error.message) || (`Gemini HTTP ${res.status}`);
-        // Retry on Vertex Express endpoint only for auth/format errors on AQ. keys
-        if (![400, 401, 403].includes(res.status)) break;
-      } catch (err) {
-        lastErr = err.message;
+    for (let mi = 0; mi < modelsToTry.length; mi++) {
+      const model = modelsToTry[mi];
+      const endpoints = [
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`
+      ];
+      if (key.startsWith('AQ.')) {
+        endpoints.push(`https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`);
       }
+      let retryNextModel = false;
+      for (let i = 0; i < endpoints.length; i++) {
+        try {
+          const res = await fetch(endpoints[i], {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: bodyStr
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && !data.error) {
+            const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            return expectJson ? JSON.parse(text.replace(/```json|```/g, '').trim()) : text;
+          }
+          lastErr = (data.error && data.error.message) || (`Gemini HTTP ${res.status}`);
+          if (/no longer available/i.test(lastErr)) { retryNextModel = true; break; }
+          if (![400, 401, 403].includes(res.status)) break;
+        } catch (err) {
+          lastErr = err.message;
+        }
+      }
+      if (!retryNextModel) break;
     }
     throw new Error(lastErr || 'Gemini isteği başarısız.');
   }
@@ -1515,7 +1526,7 @@ CRITICAL RULES:
   function renderSettings() {
     if ($('set-gas-url')) $('set-gas-url').value = state.settings.gasUrl || '';
     if ($('set-gemini-key')) $('set-gemini-key').value = state.settings.Gemini_API_Anahtari || '';
-    if ($('set-gemini-model')) $('set-gemini-model').value = state.settings.geminiModel || 'gemini-2.5-flash';
+    if ($('set-gemini-model')) $('set-gemini-model').value = state.settings.geminiModel || 'gemini-3.5-flash-lite';
     if ($('set-city')) $('set-city').value = state.settings.Sehir || 'İstanbul/Sultanbeyli';
     if ($('set-height')) $('set-height').value = state.settings.Boy || '183';
     if ($('set-theme')) $('set-theme').value = state.settings.Tema || 'Koyu';
