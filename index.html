@@ -153,7 +153,7 @@
             <div class="search-row">
               <div class="search-box">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-                <input type="search" id="wardrobe-search" placeholder="Parça, renk, kullanım şartı veya not ara...">
+                <input type="search" id="wardrobe-search" placeholder="Parça, kod (GML-01), renk veya not ara...">
               </div>
               <button class="btn btn-primary" id="btn-add-item-top" type="button">
                 <span>+ Parça Ekle</span>
@@ -208,6 +208,7 @@
             </div>
             <div class="cal-actions">
               <button class="btn btn-sm btn-ghost" id="btn-week-today" type="button">Bu Hafta</button>
+              <button class="btn btn-sm btn-ghost" id="btn-cal-blacklist" type="button">🚫 Yasaklılar (0)</button>
               <button class="btn btn-sm btn-primary" id="btn-cal-fill-week" type="button">✨ Tüm Haftayı Doldur</button>
             </div>
           </div>
@@ -368,6 +369,7 @@
                 <button class="btn btn-sm btn-gold" id="btn-mq-ai-tryon" type="button">✨ Gerçekçi AI ile Giydir</button>
                 <button class="btn btn-sm btn-primary" id="btn-mq-save-cal" type="button">Takvime Kaydet</button>
               </div>
+              <button class="btn btn-sm btn-danger-ghost btn-full mt-8" id="btn-mq-ban" type="button">🚫 Bu Kombini Bir Daha Yapma</button>
               <p class="hint mt-8" id="mq-caption">Anlık Önizleme kumaş dokusunu anında yansıtır. Gerçekçi AI modu gömlek, pantolon ve gerçek ayakkabı fotoğrafınızı tek stüdyo çekiminde birleştirir.</p>
             </article>
           </div>
@@ -453,6 +455,19 @@
             <article class="glass-card">
               <div class="card-head">
                 <div>
+                  <div class="eyebrow">Kara Liste</div>
+                  <h2 class="card-title">🚫 Yasaklı Kombinler</h2>
+                </div>
+                <span class="badge badge-warn" id="settings-blacklist-badge">0 kural</span>
+              </div>
+              <p class="muted-small mb-12">Engellediğiniz ikililer ve kombinler hem Gemini YZ hem de hızlı eşleşme tarafından bir daha üretilmez.</p>
+              <div id="settings-blacklist-preview" class="mb-12"></div>
+              <button class="btn btn-silver btn-full" id="btn-open-blacklist-mgr" type="button">Yasaklı Kombinleri Yönet</button>
+            </article>
+
+            <article class="glass-card">
+              <div class="card-head">
+                <div>
                   <div class="eyebrow">Veri Yönetimi</div>
                   <h2 class="card-title">Yerel Yedek &amp; Demo</h2>
                 </div>
@@ -472,6 +487,9 @@
 
     <!-- Floating Action Button (Wardrobe) -->
     <button class="fab hidden" id="fab-add-item" type="button" aria-label="Yeni kıyafet ekle">+</button>
+
+    <!-- Global Floating Round AI Chat Button -->
+    <button class="fab-ai-chat" id="fab-ai-chat" type="button" aria-label="YZ Stil Asistanı" title="YZ Stil Asistanı">✨</button>
 
     <!-- Mobile Bottom Navigation -->
     <nav class="bottom-nav" aria-label="Mobil menü">
@@ -572,9 +590,15 @@
               <small id="item-details-summary" class="muted-small">İstersen düzenle</small>
             </summary>
             <div class="details-inner">
-              <div class="form-group">
-                <label for="item-name">Kıyafet Adı *</label>
-                <input type="text" id="item-name" required placeholder="Örn: Lacivert Çizgili Gömlek">
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="item-name">Kıyafet Adı *</label>
+                  <input type="text" id="item-name" required placeholder="Örn: Lacivert Çizgili Gömlek">
+                </div>
+                <div class="form-group">
+                  <label for="item-code">Stok Kodu</label>
+                  <input type="text" id="item-code" placeholder="Otomatik (GML-01)" maxlength="12" style="text-transform:uppercase">
+                </div>
               </div>
 
               <div class="form-row-2">
@@ -758,7 +782,78 @@
           <button class="btn btn-sm btn-gold" id="btn-modal-mq-ai" type="button">✨ Gerçekçi AI ile Giydir</button>
           <button class="btn btn-sm btn-primary" id="btn-modal-mq-save" type="button">Takvime Kaydet</button>
         </div>
+        <button class="btn btn-sm btn-danger-ghost btn-full mt-8" id="btn-modal-mq-ban" type="button">🚫 Bu Kombini Bir Daha Yapma</button>
       </div>
+    </div>
+  </div>
+
+  <!-- ================= MODAL: BAN OUTFIT / PAIR (BLACKLIST) ================= -->
+  <div class="modal-backdrop hidden" id="modal-ban" role="dialog" aria-modal="true" aria-labelledby="modal-ban-title">
+    <div class="modal-sheet">
+      <div class="modal-handle"></div>
+      <div class="modal-header">
+        <h3 id="modal-ban-title">🚫 Bu Kombini Bir Daha Yapma</h3>
+        <button class="btn-close" data-close="modal-ban" type="button" aria-label="Kapat">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="segmented mb-12" id="ban-mode-tabs">
+          <button class="seg-btn active" data-banmode="ikili" type="button">İkiliyi Engelle (2 parça)</button>
+          <button class="seg-btn" data-banmode="kombin" type="button">Tüm Kombini Engelle</button>
+        </div>
+        <p class="muted-small mb-12" id="ban-mode-desc">Birlikte asla eşleştirilmesini istemediğiniz <strong>2 parçayı</strong> seçin.</p>
+        <div class="ban-pick-grid mb-12" id="ban-pick-grid"></div>
+        <div class="form-group">
+          <label for="ban-reason">Not / Sebep (İsteğe Bağlı)</label>
+          <input type="text" id="ban-reason" placeholder="Örn: Renkler birbirini boğuyor">
+        </div>
+      </div>
+      <div class="modal-footer-btns sticky-footer">
+        <button class="btn btn-ghost" data-close="modal-ban" type="button">Vazgeç</button>
+        <button class="btn btn-danger-ghost" id="btn-confirm-ban" type="button">🚫 Kara Listeye Ekle</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODAL: BLACKLIST MANAGER ================= -->
+  <div class="modal-backdrop hidden" id="modal-blacklist-mgr" role="dialog" aria-modal="true">
+    <div class="modal-sheet modal-sheet-lg">
+      <div class="modal-handle"></div>
+      <div class="modal-header">
+        <h3>🚫 Yasaklı Kombinler</h3>
+        <button class="btn-close" data-close="modal-blacklist-mgr" type="button" aria-label="Kapat">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted-small mb-12">Aşağıdaki ikili veya kombin kuralları aktif olarak uygulanır. İstediğiniz kuralın engelini kaldırabilirsiniz.</p>
+        <div id="blacklist-mgr-list" class="blacklist-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODAL: FLOATING AI WARDROBE CHAT DRAWER ================= -->
+  <div class="modal-backdrop hidden chat-backdrop" id="modal-ai-chat" role="dialog" aria-modal="true" aria-labelledby="ai-chat-title">
+    <div class="modal-sheet modal-sheet-chat">
+      <div class="modal-handle"></div>
+      <div class="modal-header">
+        <div class="chat-head-meta">
+          <h3 id="ai-chat-title">✨ Kılık YZ Asistanı</h3>
+          <small id="ai-chat-mode-label" class="muted-small">Gardırop verilerinize bağlı</small>
+        </div>
+        <div class="chat-head-actions">
+          <button class="btn btn-sm btn-ghost" id="btn-ai-chat-clear" type="button" title="Sohbeti temizle">Temizle</button>
+          <button class="btn-close" data-close="modal-ai-chat" type="button" aria-label="Kapat">×</button>
+        </div>
+      </div>
+      <div class="chat-quick-chips" id="ai-chat-chips">
+        <button class="chip-btn" type="button" data-chatq="Bugün hava durumuna göre dolabımdaki temizlerden ne giyeyim?">Bugün ne giyeyim?</button>
+        <button class="chip-btn" type="button" data-chatq="En az giydiğim üst giyim ve tişörtler hangileri?">En az giydiklerim</button>
+        <button class="chip-btn" type="button" data-chatq="İş toplantısı için şık ve temiz bir kombin öner.">Toplantı kombini</button>
+        <button class="chip-btn" type="button" data-chatq="Hangi parçalarım şu an kirlide veya arşivde?">Kirli / Eski özeti</button>
+      </div>
+      <div class="chat-messages" id="ai-chat-messages"></div>
+      <form class="chat-input-bar sticky-footer" id="form-ai-chat">
+        <input type="text" id="ai-chat-input" placeholder="Örn: GML-01 ile hangi pantolon gider?" autocomplete="off">
+        <button class="btn btn-primary btn-sm" id="btn-ai-chat-send" type="submit">Gönder</button>
+      </form>
     </div>
   </div>
 

@@ -1,5 +1,6 @@
 /* ==========================================================================
-   KILIK v3 — Sabit 3/4 Manken, Gerçekçi AI Giydirme, Çoklu Adet & Kirli/Temiz
+   KILIK v7 — YZ Şeffaf Kombin, Stok Kodu, Yasaklı Kombinler (Kara Liste),
+   Yüzen YZ Sohbet Asistanı & Geliştirilmiş 3/4 Manken Kumaş Render
    Relative paths only for GitHub Pages subpath hosting.
    ========================================================================== */
 (function () {
@@ -9,6 +10,7 @@
   const STORAGE_KEYS = {
     ITEMS: 'kilik_items_v1',
     PLANS: 'kilik_plans_v1',
+    BLACKLIST: 'kilik_blacklist_v1',
     SETTINGS: 'kilik_settings_v1',
     WEATHER: 'kilik_weather_v1',
     DRAFT: 'kilik_item_draft_v2'
@@ -98,6 +100,7 @@
   const state = {
     items: [],
     plans: [],
+    blacklist: [],
     settings: {
       gasUrl: '',
       Gemini_API_Anahtari: '',
@@ -119,12 +122,16 @@
     rejectedCombosByPlan: {},
     activeWornPlanId: null,
     wornChoices: {}, // itemId -> 'clean' | 'dirty'
+    banContext: { itemIds: [], planId: null, mode: 'ikili', selectedIds: new Set() },
+    itemCodeManuallyEdited: false,
+    chatHistory: [],
     activeModalMqPlanId: null,
     activeModalMqItemIds: [],
     activeModalMqTitle: '',
     aiGeneratedUrls: { ai: '', modal: '' },
     baseMannequinImg: null,
     baseMannequinDataUrl: '',
+    smoothShadingCanvas: null,
     isGasConnected: false,
     isSyncing: false,
     driveBase64Cache: new Map(),
@@ -205,6 +212,121 @@
   function isArchiveStatus(status) {
     const s = String(status || '').toLowerCase();
     return s === 'eskiler' || s === 'arşiv' || s === 'arsiv';
+  }
+
+  /* ---------- Stock Code Engine ---------- */
+  function getStockPrefix(category, subCategory) {
+    const s = String(subCategory || '').toLowerCase();
+    const c = String(category || '').toLowerCase();
+    if (s.includes('gömlek') || s.includes('gomlek')) return 'GML';
+    if (s.includes('tişört') || s.includes('tisort') || s.includes('t-shirt')) return 'TSR';
+    if (s.includes('sweat')) return 'SWT';
+    if (s.includes('kazak')) return 'KZK';
+    if (s.includes('hırka') || s.includes('hirka')) return 'HRK';
+    if (s.includes('jogger')) return 'JGR';
+    if (s.includes('şort') || s.includes('sort')) return 'SRT';
+    if (s.includes('pantolon') || s.includes('kot') || s.includes('kumaş') || s.includes('kumas')) return 'PNT';
+    if (s.includes('mont') || s.includes('kaban') || s.includes('parka')) return 'MNT';
+    if (s.includes('yelek')) return 'YLK';
+    if (s.includes('ceket') || s.includes('blazer')) return 'CKT';
+    if (c.includes('ayakkab') || s.includes('sneaker') || s.includes('bot') || s.includes('loafer')) return 'AYK';
+    if (c.includes('aksesuar')) return 'AKS';
+    if (c.includes('üst') || c.includes('ust')) return 'UST';
+    if (c.includes('alt')) return 'PNT';
+    if (c.includes('dış') || c.includes('dis')) return 'CKT';
+    return 'KLK';
+  }
+
+  function generateNextStockCode(category, subCategory, extraUsed) {
+    const prefix = getStockPrefix(category, subCategory);
+    const re = new RegExp(`^${prefix}-(\\d+)$`, 'i');
+    let maxNum = 0;
+    state.items.forEach((it) => {
+      const m = String(it.Kod || '').trim().match(re);
+      if (m) maxNum = Math.max(maxNum, Number(m[1]));
+    });
+    if (Array.isArray(extraUsed)) {
+      extraUsed.forEach((code) => {
+        const m = String(code || '').trim().match(re);
+        if (m) maxNum = Math.max(maxNum, Number(m[1]));
+      });
+    }
+    const next = maxNum + 1;
+    return `${prefix}-${String(next).padStart(2, '0')}`;
+  }
+
+  function ensureLocalStockCodes() {
+    const maxByPrefix = {};
+    state.items.forEach((it) => {
+      const c = String(it.Kod || '').trim().toUpperCase();
+      it.Kod = c;
+      const m = c.match(/^([A-Z]{2,4})-(\d+)$/);
+      if (m) maxByPrefix[m[1]] = Math.max(maxByPrefix[m[1]] || 0, Number(m[2]));
+    });
+    let changed = false;
+    state.items.forEach((it) => {
+      if (!it.Kod) {
+        const prefix = getStockPrefix(it.Kategori, it.Alt_Kategori);
+        const next = (maxByPrefix[prefix] || 0) + 1;
+        maxByPrefix[prefix] = next;
+        it.Kod = `${prefix}-${String(next).padStart(2, '0')}`;
+        changed = true;
+      }
+    });
+    return changed;
+  }
+
+  function itemCodeLabel(item) {
+    return item ? (item.Kod || item.ID || '') : '';
+  }
+
+  function shortItemName(name, maxLen) {
+    const str = String(name || '').trim();
+    const limit = maxLen || 22;
+    return str.length > limit ? str.slice(0, limit - 1) + '…' : str;
+  }
+
+  /* ---------- Blacklist Engine ---------- */
+  function isOutfitBlacklisted(itemIds, blacklist) {
+    const rules = blacklist || state.blacklist || [];
+    if (!rules.length || !Array.isArray(itemIds) || !itemIds.length) return null;
+    const set = new Set(itemIds.map(String));
+    const sortedSig = [...set].sort().join('|');
+    for (let i = 0; i < rules.length; i++) {
+      const r = rules[i];
+      const rIds = (r.Kiyafet_ID_Listesi || []).map(String).filter(Boolean);
+      if (!rIds.length) continue;
+      if (r.Tur === 'ikili' || rIds.length === 2) {
+        if (rIds.every((id) => set.has(id))) return r;
+      } else {
+        const rSig = [...new Set(rIds)].sort().join('|');
+        if (rSig === sortedSig) return r;
+      }
+    }
+    return null;
+  }
+
+  function formatBlacklistForPrompt() {
+    if (!state.blacklist.length) return 'Yok.';
+    return state.blacklist.map((r) => {
+      const labels = (r.Kiyafet_ID_Listesi || []).map((id) => {
+        const it = state.items.find((x) => x.ID === id);
+        return it ? `${it.Kod || id} (${it['Adı']})` : id;
+      });
+      const turTxt = r.Tur === 'ikili' ? 'İKİLİ YASAK (yan yana gelmesin)' : 'TAM KOMBİN YASAK';
+      return `- [${turTxt}] ID: ${JSON.stringify(r.Kiyafet_ID_Listesi)} => ${labels.join(' + ')}${r.Sebep ? ` (${r.Sebep})` : ''}`;
+    }).join('\n');
+  }
+
+  function updateBlacklistBadges() {
+    const n = state.blacklist.length;
+    const calBtn = $('btn-cal-blacklist');
+    if (calBtn) calBtn.textContent = `🚫 Yasaklılar (${n})`;
+    const sb = $('settings-blacklist-badge');
+    if (sb) {
+      sb.textContent = `${n} kural`;
+      sb.className = 'badge ' + (n > 0 ? 'badge-warn' : '');
+    }
   }
 
   /* ---------- Multi-Quantity Normalization ---------- */
@@ -316,11 +438,11 @@
   function buildDemoData() {
     const today = todayIso();
     const items = [
-      { ID: 'KLK-D01', 'Adı': 'Siyah Pamuklu Tişört', Kategori: 'Üst Giyim', Alt_Kategori: 'Tişört', Renk: 'Siyah', Mevsim: 'Mevsimlik', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 14, Notlar: 'Temel parça', AI_Etiketleri: 'günlük, rahat', Toplam_Adet: 3, Temiz_Adet: 2, Kirli_Adet: 1, Eski_Adet: 0 },
-      { ID: 'KLK-D02', 'Adı': 'Beyaz Oxford Gömlek', Kategori: 'Üst Giyim', Alt_Kategori: 'Gömlek', Renk: 'Beyaz', Mevsim: 'Mevsimlik', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 11, Notlar: '', AI_Etiketleri: 'iş, toplantı', Toplam_Adet: 1, Temiz_Adet: 1, Kirli_Adet: 0, Eski_Adet: 0 },
-      { ID: 'KLK-D03', 'Adı': 'Antrasit Blazer Ceket', Kategori: 'Dış Giyim', Alt_Kategori: 'Ceket', Renk: 'Antrasit', Mevsim: 'Kış', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 9, Notlar: '', AI_Etiketleri: 'toplantı, janti', Toplam_Adet: 1, Temiz_Adet: 1, Kirli_Adet: 0, Eski_Adet: 0 },
-      { ID: 'KLK-D04', 'Adı': 'Lacivert Kumaş Pantolon', Kategori: 'Alt Giyim', Alt_Kategori: 'Kumaş Pantolon', Renk: 'Lacivert', Mevsim: 'Mevsimlik', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 12, Notlar: '', AI_Etiketleri: 'ofis, şık', Toplam_Adet: 1, Temiz_Adet: 1, Kirli_Adet: 0, Eski_Adet: 0 },
-      { ID: 'KLK-D05', 'Adı': 'Beyaz Deri Sneaker', Kategori: 'Ayakkabı', Alt_Kategori: 'Sneaker', Renk: 'Beyaz', Mevsim: 'Mevsimlik', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 16, Notlar: '', AI_Etiketleri: 'günlük, rahat', Toplam_Adet: 1, Temiz_Adet: 1, Kirli_Adet: 0, Eski_Adet: 0 }
+      { ID: 'KLK-D01', Kod: 'TSR-01', 'Adı': 'Siyah Pamuklu Tişört', Kategori: 'Üst Giyim', Alt_Kategori: 'Tişört', Renk: 'Siyah', Mevsim: 'Mevsimlik', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 14, Notlar: 'Temel parça', AI_Etiketleri: 'günlük, rahat', Toplam_Adet: 3, Temiz_Adet: 2, Kirli_Adet: 1, Eski_Adet: 0 },
+      { ID: 'KLK-D02', Kod: 'GML-01', 'Adı': 'Beyaz Oxford Gömlek', Kategori: 'Üst Giyim', Alt_Kategori: 'Gömlek', Renk: 'Beyaz', Mevsim: 'Mevsimlik', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 11, Notlar: '', AI_Etiketleri: 'iş, toplantı', Toplam_Adet: 1, Temiz_Adet: 1, Kirli_Adet: 0, Eski_Adet: 0 },
+      { ID: 'KLK-D03', Kod: 'CKT-01', 'Adı': 'Antrasit Blazer Ceket', Kategori: 'Dış Giyim', Alt_Kategori: 'Ceket', Renk: 'Antrasit', Mevsim: 'Kış', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 9, Notlar: '', AI_Etiketleri: 'toplantı, janti', Toplam_Adet: 1, Temiz_Adet: 1, Kirli_Adet: 0, Eski_Adet: 0 },
+      { ID: 'KLK-D04', Kod: 'PNT-01', 'Adı': 'Lacivert Kumaş Pantolon', Kategori: 'Alt Giyim', Alt_Kategori: 'Kumaş Pantolon', Renk: 'Lacivert', Mevsim: 'Mevsimlik', Tarz: 'İş', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 12, Notlar: '', AI_Etiketleri: 'ofis, şık', Toplam_Adet: 1, Temiz_Adet: 1, Kirli_Adet: 0, Eski_Adet: 0 },
+      { ID: 'KLK-D05', Kod: 'AYK-01', 'Adı': 'Beyaz Deri Sneaker', Kategori: 'Ayakkabı', Alt_Kategori: 'Sneaker', Renk: 'Beyaz', Mevsim: 'Mevsimlik', Tarz: 'Günlük', Durum: 'Aktif', Gorsel_URL: '', Giyilme_Sayisi: 16, Notlar: '', AI_Etiketleri: 'günlük, rahat', Toplam_Adet: 1, Temiz_Adet: 1, Kirli_Adet: 0, Eski_Adet: 0 }
     ];
     return {
       items,
@@ -333,7 +455,9 @@
         Kiyafet_ID_Listesi: ['KLK-D03', 'KLK-D01', 'KLK-D04', 'KLK-D05'],
         AI_Manken_Gorsel_URL: '',
         Hava_Durumu_Notu: '',
-        Giyildi_Mi: false
+        Giyildi_Mi: false,
+        Kaynak: 'fallback',
+        Sebep: 'Demo başlangıç kombini: nötr koyu tonlar ve beyaz sneaker dengesi.'
       }]
     };
   }
@@ -348,13 +472,17 @@
       }
       const savedItems = localStorage.getItem(STORAGE_KEYS.ITEMS);
       const savedPlans = localStorage.getItem(STORAGE_KEYS.PLANS);
+      const savedBlk = localStorage.getItem(STORAGE_KEYS.BLACKLIST);
+      if (savedBlk) state.blacklist = JSON.parse(savedBlk) || [];
       if (savedItems) {
         state.items = JSON.parse(savedItems).map(normalizeItemQty);
         state.plans = savedPlans ? JSON.parse(savedPlans) : [];
+        if (ensureLocalStockCodes()) saveLocal();
       } else if (!state.settings.gasUrl) {
         const demo = buildDemoData();
         state.items = demo.items.map(normalizeItemQty);
         state.plans = demo.plans;
+        ensureLocalStockCodes();
         saveLocal();
       }
       const savedWeather = localStorage.getItem(STORAGE_KEYS.WEATHER);
@@ -364,6 +492,7 @@
         const demo = buildDemoData();
         state.items = demo.items.map(normalizeItemQty);
         state.plans = demo.plans;
+        ensureLocalStockCodes();
       }
     }
     applyTheme(state.settings.Tema);
@@ -378,6 +507,7 @@
         : state.items;
       localStorage.setItem(STORAGE_KEYS.ITEMS, JSON.stringify(sanitizedItems));
       localStorage.setItem(STORAGE_KEYS.PLANS, JSON.stringify(state.plans));
+      localStorage.setItem(STORAGE_KEYS.BLACKLIST, JSON.stringify(state.blacklist));
       localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(state.settings));
     } catch (err) {
       toast('Yerel önbellek doldu; Drive bağlantısı üzerinden çalışmaya devam ediliyor.', 'err');
@@ -459,6 +589,8 @@
       if (!data.ok) throw new Error(data.error || 'Bilinmeyen hata');
       if (Array.isArray(data.kiyafetler)) state.items = data.kiyafetler.map(normalizeItemQty);
       if (Array.isArray(data.haftalikPlan)) state.plans = data.haftalikPlan;
+      if (Array.isArray(data.yasakliKombinler)) state.blacklist = data.yasakliKombinler;
+      ensureLocalStockCodes();
       if (data.ayarlar) {
         if (data.ayarlar.Sehir) state.settings.Sehir = data.ayarlar.Sehir;
         if (data.ayarlar.Boy) state.settings.Boy = String(data.ayarlar.Boy);
@@ -643,31 +775,23 @@
     let lastErr = null;
     for (let mi = 0; mi < modelsToTry.length; mi++) {
       const model = modelsToTry[mi];
-      const endpoints = [
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`
-      ];
-      if (key.startsWith('AQ.')) {
-        endpoints.push(`https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`);
-      }
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
       let retryNextModel = false;
-      for (let i = 0; i < endpoints.length; i++) {
-        try {
-          const res = await fetch(endpoints[i], {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: bodyStr
-          });
-          const data = await res.json().catch(() => ({}));
-          if (res.ok && !data.error) {
-            const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-            return expectJson ? JSON.parse(text.replace(/```json|```/g, '').trim()) : text;
-          }
-          lastErr = (data.error && data.error.message) || (`Gemini HTTP ${res.status}`);
-          if (/no longer available/i.test(lastErr)) { retryNextModel = true; break; }
-          if (![400, 401, 403].includes(res.status)) break;
-        } catch (err) {
-          lastErr = err.message;
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: bodyStr
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && !data.error) {
+          const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          return expectJson ? JSON.parse(text.replace(/```json|```/g, '').trim()) : text;
         }
+        lastErr = (data.error && data.error.message) || (`Gemini HTTP ${res.status}`);
+        if (/no longer available/i.test(lastErr)) retryNextModel = true;
+      } catch (err) {
+        lastErr = err.message;
       }
       if (!retryNextModel) break;
     }
@@ -691,12 +815,27 @@
     const img = await loadImgElement(MANNEQUIN_BASE_URL);
     if (img) {
       state.baseMannequinImg = img;
+      const w = img.naturalWidth || 684;
+      const h = img.naturalHeight || 880;
       try {
         const c = document.createElement('canvas');
-        c.width = img.naturalWidth || 684;
-        c.height = img.naturalHeight || 880;
+        c.width = w;
+        c.height = h;
         c.getContext('2d').drawImage(img, 0, 0);
         state.baseMannequinDataUrl = c.toDataURL('image/jpeg', 0.9);
+      } catch (ignore) {}
+      try {
+        // Pre-compute smooth grayscale fold-shading canvas to eliminate houndstooth moire while preserving studio lighting & folds
+        const sc = document.createElement('canvas');
+        sc.width = w;
+        sc.height = h;
+        const sctx = sc.getContext('2d');
+        sctx.fillStyle = '#808080';
+        sctx.fillRect(0, 0, w, h);
+        sctx.filter = 'grayscale(1) blur(3.2px) contrast(1.06)';
+        sctx.drawImage(img, 0, 0, w, h);
+        sctx.filter = 'none';
+        state.smoothShadingCanvas = sc;
       } catch (ignore) {}
     }
     return img;
@@ -706,27 +845,98 @@
     const size = 256;
     const c = document.createElement('canvas');
     c.width = size; c.height = size;
-    const ctx = c.getContext('2d');
-    ctx.fillStyle = fallbackHex || '#3a3f4a';
-    ctx.fillRect(0, 0, size, size);
-    if (imgEl && (imgEl.naturalWidth || imgEl.width) > 0) {
-      const iw = imgEl.naturalWidth || imgEl.width;
-      const ih = imgEl.naturalHeight || imgEl.height;
-      // For trousers/shorts, sample directly from the left pant leg (avoids empty background gap between legs!)
-      const sx = category === 'Alt Giyim' ? Math.floor(iw * 0.26) : Math.floor(iw * 0.30);
-      const sy = category === 'Alt Giyim' ? Math.floor(ih * 0.32) : Math.floor(ih * 0.30);
-      const sw = Math.max(12, Math.floor(iw * (category === 'Alt Giyim' ? 0.16 : 0.40)));
-      const sh = Math.max(12, Math.floor(ih * (category === 'Alt Giyim' ? 0.26 : 0.38)));
-      const half = size / 2;
-      [[0, 0, 1, 1], [half, 0, -1, 1], [0, half, 1, -1], [half, half, -1, -1]].forEach(([dx, dy, fx, fy]) => {
-        ctx.save();
-        ctx.translate(dx + (fx === -1 ? half : 0), dy + (fy === -1 ? half : 0));
-        ctx.scale(fx, fy);
-        ctx.drawImage(imgEl, sx, sy, sw, sh, 0, 0, half, half);
-        ctx.restore();
-      });
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    const fb = fallbackHex || '#3a3f4a';
+    const fbRgb = hexToRgb(fb);
+
+    const drawSolidFabric = (r, g, b) => {
+      // Soften overly bright/saturated colors gently for realistic matte cloth
+      const lum = (r + g + b) / 3;
+      const sr = Math.round(lum + (r - lum) * 0.85);
+      const sg = Math.round(lum + (g - lum) * 0.85);
+      const sb = Math.round(lum + (b - lum) * 0.85);
+      ctx.fillStyle = `rgb(${Math.min(242, Math.max(18, sr))}, ${Math.min(242, Math.max(18, sg))}, ${Math.min(242, Math.max(18, sb))})`;
+      ctx.fillRect(0, 0, size, size);
+      // Subtle woven micro-grain so solid fabrics read like cloth, not flat plastic
+      const grain = ctx.getImageData(0, 0, size, size);
+      const gd = grain.data;
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const i = (y * size + x) * 4;
+          const weave = (((x % 4 === 0) ? 2 : 0) + ((y % 4 === 0) ? -2 : 0) + (((x * 13 + y * 7) % 5) - 2));
+          gd[i] = Math.min(250, Math.max(10, gd[i] + weave));
+          gd[i + 1] = Math.min(250, Math.max(10, gd[i + 1] + weave));
+          gd[i + 2] = Math.min(250, Math.max(10, gd[i + 2] + weave));
+        }
+      }
+      ctx.putImageData(grain, 0, 0);
+      return { canvas: c, isSolid: true };
+    };
+
+    if (!imgEl || (imgEl.naturalWidth || imgEl.width) <= 0) {
+      return drawSolidFabric(fbRgb.r, fbRgb.g, fbRgb.b);
     }
-    return c;
+
+    const iw = imgEl.naturalWidth || imgEl.width;
+    const ih = imgEl.naturalHeight || imgEl.height;
+    // Center crop (for trousers/shorts sample left pant leg to avoid background gap between legs!)
+    let sx, sy, sw, sh;
+    if (category === 'Alt Giyim') {
+      sx = Math.floor(iw * 0.25);
+      sy = Math.floor(ih * 0.30);
+      sw = Math.max(24, Math.floor(iw * 0.16));
+      sh = Math.max(24, Math.floor(ih * 0.26));
+    } else {
+      // Cover-square center crop avoiding edges/hangers/walls
+      const cropSide = Math.max(32, Math.floor(Math.min(iw, ih) * 0.42));
+      sx = Math.floor((iw - cropSide) / 2);
+      sy = Math.floor(ih * 0.28);
+      if (sy + cropSide > ih) sy = Math.max(0, Math.floor((ih - cropSide) / 2));
+      sw = Math.min(cropSide, iw - sx);
+      sh = Math.min(cropSide, ih - sy);
+    }
+
+    // Analyze sample variance to distinguish solid fabric vs plaid/striped/patterned fabric
+    const probe = document.createElement('canvas');
+    probe.width = 48; probe.height = 48;
+    const pctx = probe.getContext('2d', { willReadFrequently: true });
+    pctx.drawImage(imgEl, sx, sy, sw, sh, 0, 0, 48, 48);
+    const pd = pctx.getImageData(0, 0, 48, 48).data;
+    let sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+    for (let i = 0; i < pd.length; i += 4) {
+      sumR += pd[i]; sumG += pd[i + 1]; sumB += pd[i + 2]; cnt++;
+    }
+    const avgR = sumR / cnt, avgG = sumG / cnt, avgB = sumB / cnt;
+    let varSum = 0;
+    for (let i = 0; i < pd.length; i += 4) {
+      const dr = pd[i] - avgR, dg = pd[i + 1] - avgG, db = pd[i + 2] - avgB;
+      varSum += (dr * dr + dg * dg + db * db) / 3;
+    }
+    const stdDev = Math.sqrt(varSum / cnt);
+
+    if (stdDev < 22) {
+      return drawSolidFabric(avgR, avgG, avgB);
+    }
+
+    // Patterned garment: cover-crop into seamless mirrored tile with softened contrast & saturation
+    const tile = size / 2;
+    const coverScale = Math.max(tile / sw, tile / sh);
+    const cw = Math.min(sw, tile / coverScale);
+    const ch = Math.min(sh, tile / coverScale);
+    const cx = sx + (sw - cw) / 2;
+    const cy = sy + (sh - ch) / 2;
+
+    ctx.save();
+    ctx.filter = 'saturate(0.85) contrast(0.95) brightness(0.96)';
+    [[0, 0, 1, 1], [tile, 0, -1, 1], [0, tile, 1, -1], [tile, tile, -1, -1]].forEach(([dx, dy, fx, fy]) => {
+      ctx.save();
+      ctx.translate(dx + (fx === -1 ? tile : 0), dy + (fy === -1 ? tile : 0));
+      ctx.scale(fx, fy);
+      ctx.drawImage(imgEl, cx, cy, cw, ch, 0, 0, tile, tile);
+      ctx.restore();
+    });
+    ctx.restore();
+    return { canvas: c, isSolid: false };
   }
 
   function traceMask(ctx, normPoints, W, H) {
@@ -738,12 +948,14 @@
     ctx.closePath();
   }
 
-  function applyGarmentLayer(ctx, baseImg, W, H, polygons, fabricCanvas, colorHex, intensity) {
+  function applyGarmentLayer(ctx, baseImg, W, H, polygons, fabricInfo, colorHex, intensity) {
     const tmp = document.createElement('canvas');
     tmp.width = W; tmp.height = H;
     const tctx = tmp.getContext('2d');
+    const shadingSource = state.smoothShadingCanvas || baseImg;
+    const isSolid = fabricInfo && fabricInfo.isSolid;
+    const fabricCanvas = fabricInfo ? fabricInfo.canvas : null;
 
-    // Clip to polygons
     tctx.save();
     polygons.forEach((poly) => {
       traceMask(tctx, poly, W, H);
@@ -752,21 +964,31 @@
 
       if (fabricCanvas) {
         const pat = tctx.createPattern(fabricCanvas, 'repeat');
-        tctx.fillStyle = pat;
+        // Scale down slightly for natural fabric density instead of giant blown-up stripes/plaids
+        if (pat && pat.setTransform && !isSolid && window.DOMMatrix) {
+          pat.setTransform(new DOMMatrix().scale(0.56, 0.56));
+        }
+        tctx.fillStyle = pat || colorHex;
         tctx.fillRect(0, 0, W, H);
       } else {
         tctx.fillStyle = colorHex;
         tctx.fillRect(0, 0, W, H);
       }
 
-      // Preserve base mannequin studio folds & lighting using soft-light/multiply blend
+      // Apply smooth grayscale fold-shading (eliminates houndstooth moire while keeping realistic studio folds!)
       tctx.globalCompositeOperation = 'multiply';
-      tctx.globalAlpha = 0.72;
-      tctx.drawImage(baseImg, 0, 0, W, H);
+      tctx.globalAlpha = isSolid ? 0.72 : 0.64;
+      tctx.drawImage(shadingSource, 0, 0, W, H);
 
-      tctx.globalCompositeOperation = 'hard-light';
-      tctx.globalAlpha = 0.28;
-      tctx.drawImage(baseImg, 0, 0, W, H);
+      // Gentle studio highlight lift so dark fabrics don't crush into flat black
+      tctx.globalCompositeOperation = 'soft-light';
+      tctx.globalAlpha = isSolid ? 0.36 : 0.28;
+      tctx.drawImage(shadingSource, 0, 0, W, H);
+
+      // Subtle brightness equalizer for dark regions
+      tctx.globalCompositeOperation = 'screen';
+      tctx.globalAlpha = 0.14;
+      tctx.drawImage(shadingSource, 0, 0, W, H);
 
       tctx.restore();
     });
@@ -774,7 +996,7 @@
 
     ctx.save();
     ctx.globalAlpha = intensity;
-    ctx.filter = 'blur(0.6px)';
+    ctx.filter = 'blur(0.75px)';
     ctx.drawImage(tmp, 0, 0);
     ctx.filter = 'none';
     ctx.restore();
@@ -873,10 +1095,10 @@
       return;
     }
     stripEl.innerHTML = items.map((p) => `
-      <div class="strip-item" title="${escapeHtml(p['Adı'])}">
+      <div class="strip-item" title="${escapeHtml(itemCodeLabel(p) + ' • ' + p['Adı'])}">
         <img src="${itemImage(p)}" alt="${escapeHtml(p['Adı'])}">
         <span>${escapeHtml(p['Adı'])}</span>
-        <small>${escapeHtml(p.Alt_Kategori || p.Kategori)}</small>
+        <small>${escapeHtml(itemCodeLabel(p))}</small>
       </div>`).join('');
   }
 
@@ -1122,11 +1344,15 @@ CRITICAL RULES:
 
     let bestCombo = null;
     let bestComboScore = -9999;
-    for (let ti = 0; ti < Math.max(1, Math.min(tops.length, 8)); ti++) {
-      for (let bi = 0; bi < Math.max(1, Math.min(bottoms.length, 6)); bi++) {
+    const maxTops = Math.min(tops.length, 14);
+    const maxBots = Math.min(bottoms.length, 12);
+    for (let ti = 0; ti < Math.max(1, maxTops); ti++) {
+      for (let bi = 0; bi < Math.max(1, maxBots); bi++) {
         const chosen = [tops[ti], bottoms[bi], outers[0], shoes[0], accs[0]].filter(Boolean);
         if (!chosen.length) continue;
-        const sig = chosen.map((x) => x.ID).sort().join('|');
+        const cIds = chosen.map((x) => x.ID);
+        if (isOutfitBlacklisted(cIds, state.blacklist)) continue;
+        const sig = [...cIds].sort().join('|');
         if (exclSet.has(sig)) continue;
         let sc = (tops[ti] ? scoreItem(tops[ti]) : 0) + (bottoms[bi] ? scoreItem(bottoms[bi]) : 0);
         if (tops[ti] && bottoms[bi] && (neutralize(tops[ti].Renk) || neutralize(bottoms[bi].Renk))) sc += 5;
@@ -1134,13 +1360,29 @@ CRITICAL RULES:
         if (sc > bestComboScore) { bestComboScore = sc; bestCombo = chosen; }
       }
     }
-    if (!bestCombo) bestCombo = [tops[0], bottoms[0], outers[0], shoes[0], accs[0]].filter(Boolean);
+    // If still blocked (e.g. outer/shoe triggers a pair ban), try minimal top+bottom combination
+    if (!bestCombo) {
+      for (let ti = 0; ti < tops.length; ti++) {
+        for (let bi = 0; bi < bottoms.length; bi++) {
+          const minimal = [tops[ti], bottoms[bi]].filter(Boolean);
+          if (!isOutfitBlacklisted(minimal.map((x) => x.ID), state.blacklist)) {
+            bestCombo = minimal;
+            break;
+          }
+        }
+        if (bestCombo) break;
+      }
+    }
+    if (!bestCombo) bestCombo = [];
 
     return {
       title: wantFormal ? 'Şık İş & Etkinlik Kombini' : (isWeekend ? 'Hafta Sonu Rahat Kombin' : 'Günün Dengeli Kombini'),
       eventName: wantFormal ? 'İş / Toplantı Kombini' : (isWeekend ? 'Hafta Sonu' : 'Günlük Kombin'),
       itemIds: bestCombo.map((x) => x.ID),
-      reason: `${temp}°C${rainy ? ' (yağışlı)' : ''} hava ve temiz adet rotasyonu dikkate alınarak ${bestCombo.length} parça seçildi.`
+      source: 'fallback',
+      reason: bestCombo.length
+        ? `${temp}°C${rainy ? ' yağışlı' : ''} hava için nötr renk uyumu ve temiz rotasyonla hızlı eşleşme yapıldı.`
+        : 'Yasaklı kurallar ve temiz stok kısıtıyla uygun kombin bulunamadı; kuralları gözden geçirin.'
     };
   }
 
@@ -1200,8 +1442,12 @@ CRITICAL RULES:
     renderCalendar();
     renderAiView();
     renderSettings();
+    updateBlacklistBadges();
+    renderBlacklistManager();
     updateSyncBadges(state.isGasConnected, undefined, state.isSyncing);
     updateGeminiKeyHint();
+    const chatLbl = $('ai-chat-mode-label');
+    if (chatLbl) chatLbl.textContent = getGeminiKey() ? `Gemini ${state.settings.geminiModel} · Gardırobunuza bağlı` : 'Yerel akıllı yanıt modu (API anahtarı yok)';
   }
 
   function renderDashboard() {
@@ -1233,13 +1479,14 @@ CRITICAL RULES:
         const pcs = (plan.Kiyafet_ID_Listesi || []).map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
         todayBox.innerHTML = `
           <div class="muted-small mb-12">${escapeHtml(plan.Etkinlik_Adi || plan.Zaman_Dilimi)} ${plan.Giyildi_Mi ? '<span class="badge badge-ok">Giyildi ✓</span>' : ''}</div>
-          <div class="today-thumbs">${pcs.map((p) => `<div class="today-thumb"><img src="${itemImage(p)}" alt="${escapeHtml(p['Adı'])}"><span>${escapeHtml(p['Adı'])}</span></div>`).join('')}</div>
+          <div class="today-thumbs">${pcs.map((p) => `<div class="today-thumb" data-detail-id="${escapeHtml(p.ID)}" style="cursor:pointer"><img src="${itemImage(p)}" alt="${escapeHtml(p['Adı'])}"><span>${escapeHtml(itemCodeLabel(p) ? itemCodeLabel(p) + ' · ' : '')}${escapeHtml(p['Adı'])}</span></div>`).join('')}</div>
           <div class="btn-group mt-16">
             <button class="btn btn-sm btn-silver" type="button" id="dash-today-mq">Mankende Gör</button>
             ${!plan.Giyildi_Mi ? `<button class="btn btn-sm btn-primary" type="button" id="dash-today-worn">Giyildi ✓</button>` : ''}
           </div>`;
         if ($('dash-today-mq')) $('dash-today-mq').onclick = () => openMannequinModal(plan.Plan_ID, pcs.map((x) => x.ID), plan.Etkinlik_Adi || 'Bugünün Kılığı');
         if ($('dash-today-worn')) $('dash-today-worn').onclick = () => openWornModal(plan.Plan_ID);
+        todayBox.querySelectorAll('[data-detail-id]').forEach((el) => { el.onclick = () => openDetailModal(el.dataset.detailId); });
       }
     }
 
@@ -1307,7 +1554,7 @@ CRITICAL RULES:
       if (f.season && item.Mevsim !== f.season) return false;
       if (f.style && item.Tarz !== f.style) return false;
       if (q) {
-        const hay = [item['Adı'], item.Kategori, item.Alt_Kategori, item.Renk, item.Notlar, item.AI_Etiketleri].join(' ').toLowerCase();
+        const hay = [item.Kod, item['Adı'], item.Kategori, item.Alt_Kategori, item.Renk, item.Notlar, item.AI_Etiketleri].join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1332,6 +1579,7 @@ CRITICAL RULES:
             <img src="${itemImage(item)}" alt="${escapeHtml(item['Adı'])}" loading="lazy">
             <span class="item-status-pill ${stClass}">${escapeHtml(stLabel)}</span>
             ${isMulti ? `<span class="item-qty-badge">${item.Toplam_Adet}x</span>` : ''}
+            ${item.Kod ? `<span class="item-code-pill">${escapeHtml(item.Kod)}</span>` : ''}
             <span class="item-wear-pill">${Number(item.Giyilme_Sayisi || 0)}×</span>
           </div>
           <div class="item-body">
@@ -1374,20 +1622,38 @@ CRITICAL RULES:
 
       const renderSlot = (plan, isExtra) => {
         const pcs = (plan.Kiyafet_ID_Listesi || []).map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
+        const src = String(plan.Kaynak || '').toLowerCase();
+        const srcBadge = src === 'ai'
+          ? '<span class="source-badge ai">✨ YZ Önerisi</span>'
+          : (src === 'fallback' ? '<span class="source-badge fallback">⚙️ Hızlı Eşleşme</span>' : '<span class="source-badge manual">✎ Manuel</span>');
         return `
           <div class="plan-slot ${isExtra ? 'extra' : ''} ${plan.Giyildi_Mi ? 'worn' : ''}">
             <div class="plan-slot-head">
               <span class="plan-slot-title">${isExtra ? '★ ' : ''}${escapeHtml(plan.Etkinlik_Adi || plan.Zaman_Dilimi)}</span>
               ${plan.Giyildi_Mi ? '<span class="badge badge-ok">Giyildi ✓</span>' : `<span class="badge">${isExtra ? 'Ek Etkinlik' : 'Ana Kombin'}</span>`}
             </div>
-            <div class="plan-slot-thumbs">${pcs.length ? pcs.map((p) => `<img src="${itemImage(p)}" title="${escapeHtml(p['Adı'])}" alt="${escapeHtml(p['Adı'])}">`).join('') : '<span class="muted-small">Parça seçilmemiş</span>'}</div>
+            <div class="plan-meta-line">${srcBadge}</div>
+            ${plan.Sebep ? `<p class="plan-reason ${src === 'ai' ? '' : 'fallback'}">${escapeHtml(plan.Sebep)}</p>` : ''}
+            <div class="cal-piece-list">
+              ${pcs.length
+                ? pcs.map((p) => `
+                  <button type="button" class="cal-piece-chip" data-detail-id="${escapeHtml(p.ID)}" title="${escapeHtml(itemCodeLabel(p) + ' • ' + p['Adı'])}">
+                    <img src="${itemImage(p)}" alt="${escapeHtml(p['Adı'])}" loading="lazy">
+                    <div class="cal-piece-chip-info">
+                      <span class="cal-piece-code">${escapeHtml(itemCodeLabel(p))}</span>
+                      <span class="cal-piece-name">${escapeHtml(shortItemName(p['Adı'], 20))}</span>
+                    </div>
+                  </button>`).join('')
+                : '<span class="muted-small">Parça seçilmemiş</span>'}
+            </div>
             <div class="plan-slot-actions">
               ${!plan.Giyildi_Mi
                 ? `<button class="btn btn-sm btn-primary" data-act="worn" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Giyildi ✓</button>
                    <button class="btn btn-sm btn-silver" data-act="swap" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Değiştir ↻</button>`
                 : `<button class="btn btn-sm btn-ghost" data-act="unworn" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Geri Al</button>`}
-              <button class="btn btn-sm btn-silver" data-act="mq" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Mankende Gör</button>
+              <button class="btn btn-sm btn-silver" data-act="mq" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Mankende</button>
               <button class="btn btn-sm btn-ghost" data-act="edit" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Düzenle</button>
+              <button class="btn btn-sm btn-danger-ghost" data-act="ban" data-plan="${escapeHtml(plan.Plan_ID)}" type="button" title="Bu kombini bir daha yapma">🚫</button>
               <button class="btn btn-sm btn-danger-ghost" data-act="del" data-plan="${escapeHtml(plan.Plan_ID)}" type="button">Sil</button>
             </div>
           </div>`;
@@ -1407,6 +1673,7 @@ CRITICAL RULES:
 
     wrap.innerHTML = html;
     wrap.querySelectorAll('[data-add-plan]').forEach((btn) => { btn.onclick = () => openPlanModal({ date: btn.dataset.addPlan, slot: btn.dataset.slot }); });
+    wrap.querySelectorAll('[data-detail-id]').forEach((chip) => { chip.onclick = () => openDetailModal(chip.dataset.detailId); });
     wrap.querySelectorAll('[data-act]').forEach((btn) => {
       const planId = btn.dataset.plan;
       const act = btn.dataset.act;
@@ -1416,6 +1683,10 @@ CRITICAL RULES:
         if (act === 'swap') swapSinglePlan(planId);
         if (act === 'edit') openPlanModal({ planId });
         if (act === 'del') deletePlan(planId);
+        if (act === 'ban') {
+          const plan = state.plans.find((p) => p.Plan_ID === planId);
+          if (plan) openBanModal(plan.Kiyafet_ID_Listesi || [], plan.Plan_ID);
+        }
         if (act === 'mq') {
           const plan = state.plans.find((p) => p.Plan_ID === planId);
           if (plan) openMannequinModal(plan.Plan_ID, plan.Kiyafet_ID_Listesi || [], plan.Etkinlik_Adi || `${plan.Tarih} Kombini`);
@@ -1425,7 +1696,8 @@ CRITICAL RULES:
   }
 
   async function fillEntireWeek() {
-    if (!state.items.some(isItemClean)) { toast('Dolabınızda temiz kıyafet (Temiz_Adet > 0) yok.', 'err'); return; }
+    const cleanItems = state.items.filter(isItemClean);
+    if (!cleanItems.length) { toast('Dolabınızda temiz kıyafet (Temiz_Adet > 0) yok.', 'err'); return; }
     const monIso = getMondayIso(state.weekOffset);
     const weekDates = Array.from({ length: 7 }, (_, i) => addDays(monIso, i));
     const existingMain = state.plans.filter((p) => weekDates.includes(p.Tarih) && p.Zaman_Dilimi === 'Ana Kombin');
@@ -1439,9 +1711,15 @@ CRITICAL RULES:
         overwriteUnworn = confirm('Bazı günler zaten planlı.\n\n• Tamam: Giyilmemiş tüm günleri yeniden doldur\n• İptal: Sadece boş günleri doldur');
       }
     }
+
+    const targetDates = weekDates.filter((iso) => {
+      const existing = state.plans.find((p) => p.Tarih === iso && p.Zaman_Dilimi === 'Ana Kombin');
+      return !(existing && (existing.Giyildi_Mi || !overwriteUnworn));
+    });
+    if (!targetDates.length) { toast('Doldurulacak boş gün kalmadı.', 'ok'); return; }
+
     const usedTopIds = [];
     const usedBottomHistory = [];
-    const batchPlans = [];
     weekDates.forEach((iso) => {
       const keep = state.plans.find((p) => p.Tarih === iso && p.Zaman_Dilimi === 'Ana Kombin');
       if (keep && (keep.Giyildi_Mi || !overwriteUnworn)) {
@@ -1452,34 +1730,105 @@ CRITICAL RULES:
         });
       }
     });
-    weekDates.forEach((iso) => {
+
+    const fillBtn = $('btn-cal-fill-week');
+    if (fillBtn) { fillBtn.disabled = true; fillBtn.textContent = '✨ YZ Planlıyor...'; }
+
+    let aiDayMap = {};
+    let usedFallbackReason = '';
+    if (isLikelyValidGeminiKey(getGeminiKey())) {
+      try {
+        const catalog = cleanItems.map((i) => ({
+          id: i.ID, kod: itemCodeLabel(i), ad: i['Adı'], kat: i.Kategori,
+          alt: i.Alt_Kategori, renk: i.Renk, mevsim: i.Mevsim, tarz: i.Tarz,
+          temiz: i.Temiz_Adet, giyilme: Number(i.Giyilme_Sayisi || 0)
+        }));
+        const daysPayload = targetDates.map((iso) => {
+          const w = state.weather && state.weather.daily && state.weather.daily[iso];
+          const wMeta = w ? (WMO_MAP[w.code] || { text: 'Bulutlu' }) : null;
+          return {
+            tarih: iso,
+            gun: TR_DAYS[parseIso(iso).getDay()],
+            hava: w ? `${w.max}°C/${w.min}°C (${wMeta.text}${isRainyCode(w.code) ? ', yağışlı' : ''})` : 'Bilinmiyor'
+          };
+        });
+        const prompt = `Sen erkek stil danışmanısın. Kullanıcı ${state.settings.Boy || 183} cm, şehir: ${state.settings.Sehir || 'İstanbul/Sultanbeyli'}.
+Aşağıdaki günler için SADECE verilen TEMİZ kıyafetlerden haftalık kombin planı oluştur.
+KURALLAR:
+1. Üst giyimleri haftaya dengeli dağıt, art arda aynı pantolonu seçme (temiz adet > 1 değilse).
+2. Hava durumuna (sıcaklık ve yağış) ve hafta içi/sonu tarzına dikkat et.
+3. YASAKLI / KARA LİSTE KURALLARINA KESİNLİKLE UY — yasaklı ikilileri veya kombinleri ASLA üretme:
+${formatBlacklistForPrompt()}
+4. Her gün için 1 kısa Türkçe sebep cümlesi yaz ("reason").
+SADECE JSON döndür: {"days":[{"tarih":"YYYY-MM-DD","eventName":"Günlük Kombin","itemIds":["ID1","ID2"],"reason":"1 cümlelik Türkçe sebep"}]}.
+Günler: ${JSON.stringify(daysPayload)}
+Temiz Dolap: ${JSON.stringify(catalog)}`;
+        const aiRes = await callGemini([{ text: prompt }], true);
+        const list = Array.isArray(aiRes?.days) ? aiRes.days : [];
+        list.forEach((d) => {
+          if (!d || !d.tarih || !Array.isArray(d.itemIds)) return;
+          const validIds = [...new Set(d.itemIds.map(String))].filter((id) => cleanItems.some((c) => c.ID === id));
+          if (validIds.length >= 2 && !isOutfitBlacklisted(validIds, state.blacklist)) {
+            aiDayMap[d.tarih] = { eventName: d.eventName || 'Günlük Kombin', itemIds: validIds, reason: d.reason || 'YZ hava ve renk uyumuna göre seçti.' };
+          }
+        });
+        if (Object.keys(aiDayMap).length === 0) usedFallbackReason = 'Gemini geçerli/yasaksız kombin döndürmedi.';
+      } catch (err) {
+        usedFallbackReason = 'Gemini hatası: ' + String(err.message || '').slice(0, 70);
+      }
+    } else {
+      usedFallbackReason = 'Gemini API anahtarı girilmedi.';
+    }
+
+    if (fillBtn) { fillBtn.disabled = false; fillBtn.textContent = '✨ Tüm Haftayı Doldur'; }
+
+    const batchPlans = [];
+    let aiCount = 0;
+    let fallbackCount = 0;
+    targetDates.forEach((iso) => {
       const existing = state.plans.find((p) => p.Tarih === iso && p.Zaman_Dilimi === 'Ana Kombin');
-      if (existing && (existing.Giyildi_Mi || !overwriteUnworn)) return;
-      const sameDayIds = state.plans.filter((p) => p.Tarih === iso && p.Zaman_Dilimi !== 'Ana Kombin').flatMap((p) => p.Kiyafet_ID_Listesi || []);
-      const suggestion = pickOutfitForDay({ dateIso: iso, occasionText: '', usedTopIds, usedBottomHistory, sameDayIds, excludedSignatures: [] });
       const w = state.weather && state.weather.daily && state.weather.daily[iso];
+      let chosen;
+      if (aiDayMap[iso]) {
+        chosen = { ...aiDayMap[iso], source: 'ai' };
+        aiCount++;
+      } else {
+        const sameDayIds = state.plans.filter((p) => p.Tarih === iso && p.Zaman_Dilimi !== 'Ana Kombin').flatMap((p) => p.Kiyafet_ID_Listesi || []);
+        const fb = pickOutfitForDay({ dateIso: iso, occasionText: '', usedTopIds, usedBottomHistory, sameDayIds, excludedSignatures: [] });
+        chosen = { eventName: fb.eventName, itemIds: fb.itemIds, reason: fb.reason, source: 'fallback' };
+        fallbackCount++;
+      }
+      if (!chosen.itemIds.length) return;
       const plan = {
         Plan_ID: existing ? existing.Plan_ID : generateId('PLN'),
         Tarih: iso, Gun_Adi: TR_DAYS[parseIso(iso).getDay()], Zaman_Dilimi: 'Ana Kombin',
-        Etkinlik_Adi: suggestion.eventName || 'Günlük Kombin', Kiyafet_ID_Listesi: suggestion.itemIds,
-        AI_Manken_Gorsel_URL: '', Hava_Durumu_Notu: w ? `${w.max}°/${w.min}°` : '', Giyildi_Mi: false
+        Etkinlik_Adi: chosen.eventName || 'Günlük Kombin', Kiyafet_ID_Listesi: chosen.itemIds,
+        AI_Manken_Gorsel_URL: '', Hava_Durumu_Notu: w ? `${w.max}°/${w.min}°` : '', Giyildi_Mi: false,
+        Kaynak: chosen.source, Sebep: chosen.reason || ''
       };
       if (existing) state.plans[state.plans.findIndex((p) => p.Plan_ID === existing.Plan_ID)] = plan;
       else state.plans.push(plan);
       batchPlans.push(plan);
-      suggestion.itemIds.forEach((id) => {
+      chosen.itemIds.forEach((id) => {
         const it = state.items.find((x) => x.ID === id);
         if (it && it.Kategori === 'Üst Giyim') usedTopIds.push(id);
         if (it && it.Kategori === 'Alt Giyim') usedBottomHistory.push(id);
       });
     });
-    if (!batchPlans.length) { toast('Doldurulacak boş gün kalmadı.', 'ok'); return; }
+
+    if (!batchPlans.length) { toast('Uygun temiz kombin üretilemedi (kara listeyi kontrol edin).', 'err'); return; }
     saveLocal(); renderCalendar(); renderDashboard();
-    toast(`${batchPlans.length} günün kombini dolduruldu!`, 'ok');
+    if (aiCount > 0 && fallbackCount === 0) {
+      toast(`✨ ${aiCount} gün Gemini YZ tarafından planlandı!`, 'ok');
+    } else if (aiCount > 0) {
+      toast(`✨ ${aiCount} gün YZ, ⚙️ ${fallbackCount} gün hızlı eşleşme ile dolduruldu.`, 'ok');
+    } else {
+      toast(`⚙️ Hızlı eşleşme kullanıldı (${usedFallbackReason}) — ${fallbackCount} gün planlandı.`, '');
+    }
     if (state.settings.gasUrl) queueDriveTask(() => gasPost({ action: 'savePlansBatch', plans: batchPlans }).catch(() => {}));
   }
 
-  async function swapSinglePlan(planId) {
+  async function swapSinglePlan(planId, silentBanner) {
     const planIdx = state.plans.findIndex((p) => p.Plan_ID === planId);
     if (planIdx === -1) return;
     const plan = state.plans[planIdx];
@@ -1487,6 +1836,7 @@ CRITICAL RULES:
     const oldSig = [...(plan.Kiyafet_ID_Listesi || [])].sort().join('|');
     if (!state.rejectedCombosByPlan[planId]) state.rejectedCombosByPlan[planId] = [];
     if (oldSig && !state.rejectedCombosByPlan[planId].includes(oldSig)) state.rejectedCombosByPlan[planId].push(oldSig);
+
     const targetDate = plan.Tarih;
     const monIso = getMondayIso(state.weekOffset);
     const weekDates = Array.from({ length: 7 }, (_, i) => addDays(monIso, i));
@@ -1504,12 +1854,55 @@ CRITICAL RULES:
         });
       }
     });
-    const nextPick = pickOutfitForDay({ dateIso: targetDate, occasionText: plan.Etkinlik_Adi || '', usedTopIds, usedBottomHistory, sameDayIds, excludedSignatures: state.rejectedCombosByPlan[planId] });
-    if (!nextPick.itemIds.length) { state.rejectedCombosByPlan[planId] = [oldSig]; return swapSinglePlan(planId); }
-    const updatedPlan = { ...plan, Kiyafet_ID_Listesi: nextPick.itemIds, AI_Manken_Gorsel_URL: '' };
+
+    const cleanItems = state.items.filter(isItemClean);
+    let nextPick = null;
+    let fallbackNote = '';
+    const w = state.weather && state.weather.daily && state.weather.daily[targetDate];
+
+    if (isLikelyValidGeminiKey(getGeminiKey()) && cleanItems.length >= 2) {
+      if (!silentBanner) toast(`${plan.Gun_Adi} için YZ yeni kombin hazırlıyor...`, '');
+      try {
+        const catalog = cleanItems.map((i) => ({ id: i.ID, kod: itemCodeLabel(i), ad: i['Adı'], kat: i.Kategori, alt: i.Alt_Kategori, renk: i.Renk, mevsim: i.Mevsim, tarz: i.Tarz, temiz: i.Temiz_Adet }));
+        const prompt = `Sadece ${plan.Tarih} (${plan.Gun_Adi}) günü için "${plan.Etkinlik_Adi || 'Günlük Kombin'}" adına ALTERNATİF bir erkek kombini öner.
+Hava: ${w ? `${w.max}°C/${w.min}°C` : 'Bilinmiyor'}.
+Bu gün için DAHA ÖNCE REDDEDİLEN imza: ${JSON.stringify(state.rejectedCombosByPlan[planId])}. Aynı kombini tekrar önerme!
+YASAKLI / KARA LİSTE KURALLARI (ASLA kullanma):
+${formatBlacklistForPrompt()}
+SADECE JSON döndür: {"itemIds":["ID1","ID2"],"reason":"1 cümlelik Türkçe sebep"}.
+Temiz Dolap: ${JSON.stringify(catalog)}`;
+        const ai = await callGemini([{ text: prompt }], true);
+        const validIds = [...new Set((ai.itemIds || []).map(String))].filter((id) => cleanItems.some((c) => c.ID === id));
+        const newSig = [...validIds].sort().join('|');
+        if (validIds.length >= 2 && !state.rejectedCombosByPlan[planId].includes(newSig) && !isOutfitBlacklisted(validIds, state.blacklist)) {
+          nextPick = { itemIds: validIds, source: 'ai', reason: ai.reason || 'Gemini YZ alternatif olarak seçti.' };
+        } else {
+          fallbackNote = 'YZ önerisi filtreye takıldı';
+        }
+      } catch (err) {
+        fallbackNote = 'YZ erişilemedi';
+      }
+    }
+
+    if (!nextPick) {
+      const fb = pickOutfitForDay({ dateIso: targetDate, occasionText: plan.Etkinlik_Adi || '', usedTopIds, usedBottomHistory, sameDayIds, excludedSignatures: state.rejectedCombosByPlan[planId] });
+      if (!fb.itemIds.length) {
+        state.rejectedCombosByPlan[planId] = [oldSig];
+        const retryFb = pickOutfitForDay({ dateIso: targetDate, occasionText: plan.Etkinlik_Adi || '', usedTopIds, usedBottomHistory, sameDayIds, excludedSignatures: [] });
+        nextPick = { itemIds: retryFb.itemIds, source: 'fallback', reason: retryFb.reason };
+      } else {
+        nextPick = { itemIds: fb.itemIds, source: 'fallback', reason: fb.reason };
+      }
+    }
+    if (!nextPick.itemIds.length) { toast('Yasaklı kurallar dışında uygun temiz kombin bulunamadı.', 'err'); return; }
+
+    const updatedPlan = { ...plan, Kiyafet_ID_Listesi: nextPick.itemIds, AI_Manken_Gorsel_URL: '', Kaynak: nextPick.source, Sebep: nextPick.reason };
     state.plans[planIdx] = updatedPlan;
     saveLocal(); renderCalendar(); renderDashboard();
-    toast(`${plan.Gun_Adi} kombini diğer günlere dokunulmadan yenilendi.`, 'ok');
+    if (!silentBanner) {
+      if (nextPick.source === 'ai') toast(`✨ ${plan.Gun_Adi} kombini Gemini YZ ile yenilendi.`, 'ok');
+      else toast(`⚙️ ${plan.Gun_Adi} kombini hızlı eşleşmeyle yenilendi${fallbackNote ? ` (${fallbackNote})` : ''}.`, '');
+    }
     if (state.settings.gasUrl) queueDriveTask(() => gasPost({ action: 'savePlan', plan: updatedPlan }).catch(() => {}));
   }
 
@@ -1621,11 +2014,13 @@ CRITICAL RULES:
     }
 
     const src = editItem || prefill || {};
+    state.itemCodeManuallyEdited = Boolean(editItem && editItem.Kod);
     $('modal-item-title').textContent = editItem ? 'Kıyafeti Düzenle' : 'Yeni Kıyafet Ekle';
     $('item-id').value = editItem ? editItem.ID : '';
     $('item-name').value = src['Adı'] || '';
     $('item-category').value = src.Kategori && CATEGORIES[src.Kategori] ? src.Kategori : 'Üst Giyim';
     populateSubcategories($('item-category').value, src.Alt_Kategori);
+    if ($('item-code')) $('item-code').value = (editItem && editItem.Kod) ? editItem.Kod : generateNextStockCode($('item-category').value, $('item-subcategory').value);
     $('item-color').value = src.Renk || '';
     $('item-season').value = src.Mevsim || 'Mevsimlik';
     $('item-style').value = src.Tarz || 'Günlük';
@@ -1696,6 +2091,7 @@ CRITICAL RULES:
       <div class="detail-hero">
         <img src="${itemImage(item)}" class="detail-img" alt="${escapeHtml(item['Adı'])}">
         <div class="btn-group">
+          ${item.Kod ? `<span class="code-tag">${escapeHtml(item.Kod)}</span>` : ''}
           <span class="badge ${isItemClean(item) ? 'badge-ok' : (item.Kirli_Adet > 0 ? 'badge-warn' : '')}">${isItemClean(item) ? 'Kombinlenebilir' : (item.Kirli_Adet > 0 ? 'Tümü Kirlide' : 'Arşivde')}</span>
           <span class="badge badge-gold">${Number(item.Giyilme_Sayisi || 0)} kez giyildi</span>
         </div>
@@ -1771,11 +2167,17 @@ CRITICAL RULES:
       else { clean = newTotal; dirty = 0; archived = 0; }
     }
 
+    const catVal = $('item-category').value;
+    const subVal = $('item-subcategory').value;
+    const rawCode = $('item-code') ? $('item-code').value.trim().toUpperCase() : '';
+    const finalCode = rawCode || (existing && existing.Kod ? existing.Kod : generateNextStockCode(catVal, subVal));
+
     const record = normalizeItemQty({
       ID: editId || generateId('KLK'),
-      'Adı': $('item-name').value.trim() || `${$('item-color').value || ''} ${$('item-subcategory').value}`.trim(),
-      Kategori: $('item-category').value,
-      Alt_Kategori: $('item-subcategory').value,
+      Kod: finalCode,
+      'Adı': $('item-name').value.trim() || `${$('item-color').value || ''} ${subVal}`.trim(),
+      Kategori: catVal,
+      Alt_Kategori: subVal,
       Renk: $('item-color').value.trim(),
       Mevsim: $('item-season').value,
       Tarz: $('item-style').value,
@@ -1871,12 +2273,16 @@ CRITICAL RULES:
       if (dupMain) { existing = dupMain; existingId = dupMain.Plan_ID; }
     }
     const w = state.weather && state.weather.daily && state.weather.daily[dateIso];
+    const pendingMeta = state._pendingPlanMeta || null;
+    state._pendingPlanMeta = null;
     const plan = {
       Plan_ID: existingId || generateId('PLN'),
       Tarih: dateIso, Gun_Adi: TR_DAYS[parseIso(dateIso).getDay()], Zaman_Dilimi: slot,
       Etkinlik_Adi: $('plan-event-name').value.trim() || (slot === 'Ana Kombin' ? 'Günlük Kombin' : 'Ek Etkinlik'),
       Kiyafet_ID_Listesi: ids, AI_Manken_Gorsel_URL: existing ? (existing.AI_Manken_Gorsel_URL || '') : '',
-      Hava_Durumu_Notu: w ? `${w.max}°/${w.min}°` : '', Giyildi_Mi: existing ? Boolean(existing.Giyildi_Mi) : false
+      Hava_Durumu_Notu: w ? `${w.max}°/${w.min}°` : '', Giyildi_Mi: existing ? Boolean(existing.Giyildi_Mi) : false,
+      Kaynak: pendingMeta ? pendingMeta.Kaynak : (existing && existing.Kaynak ? existing.Kaynak : 'manual'),
+      Sebep: pendingMeta ? pendingMeta.Sebep : (existing && existing.Sebep ? existing.Sebep : '')
     };
     if (existing) state.plans[state.plans.findIndex((p) => p.Plan_ID === existingId)] = plan;
     else state.plans.push(plan);
@@ -1967,6 +2373,335 @@ CRITICAL RULES:
     if (state.settings.gasUrl) queueDriveTask(() => gasPost({ action: 'unmarkPlanWorn', planId }).catch(() => {}));
   }
 
+  /* ---------- Blacklist Modal & Manager ---------- */
+  function openBanModal(itemIds, planId) {
+    const validItems = (itemIds || []).map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
+    if (validItems.length < 2) {
+      toast('Yasaklı kural oluşturmak için kombinde en az 2 parça olmalı.', 'err');
+      return;
+    }
+    state.banContext = {
+      itemIds: validItems.map((x) => x.ID),
+      planId: planId || null,
+      mode: 'ikili',
+      selectedIds: new Set()
+    };
+    // Pre-select top + bottom if present for fast 1-tap pair banning
+    const top = validItems.find((p) => p.Kategori === 'Üst Giyim');
+    const bot = validItems.find((p) => p.Kategori === 'Alt Giyim');
+    if (top && bot) { state.banContext.selectedIds.add(top.ID); state.banContext.selectedIds.add(bot.ID); }
+    else { state.banContext.selectedIds.add(validItems[0].ID); state.banContext.selectedIds.add(validItems[1].ID); }
+
+    if ($('ban-reason')) $('ban-reason').value = '';
+    document.querySelectorAll('#ban-mode-tabs .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.banmode === 'ikili'));
+    renderBanPicker();
+    openModal('modal-ban');
+  }
+
+  function renderBanPicker() {
+    const ctx = state.banContext;
+    const isPair = ctx.mode === 'ikili';
+    if ($('ban-mode-desc')) {
+      $('ban-mode-desc').innerHTML = isPair
+        ? 'Birlikte asla yan yana gelmesini istemediğiniz <strong>2 parçayı</strong> seçin.'
+        : 'Bu kombindeki <strong>tüm parçaların</strong> aynı anda eşleştirilmesini engelleyin.';
+    }
+    const grid = $('ban-pick-grid');
+    if (!grid) return;
+    const pcs = ctx.itemIds.map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
+    grid.innerHTML = pcs.map((p) => {
+      const sel = !isPair || ctx.selectedIds.has(p.ID);
+      return `<div class="ban-pick-card ${sel ? 'selected' : ''}" data-ban-id="${escapeHtml(p.ID)}">
+        <img src="${itemImage(p)}" alt="${escapeHtml(p['Adı'])}">
+        <span class="cal-piece-code">${escapeHtml(itemCodeLabel(p))}</span>
+        <span>${escapeHtml(shortItemName(p['Adı'], 18))}</span>
+      </div>`;
+    }).join('');
+    grid.querySelectorAll('[data-ban-id]').forEach((card) => {
+      card.onclick = () => {
+        if (!isPair) return;
+        const id = card.dataset.banId;
+        if (ctx.selectedIds.has(id)) ctx.selectedIds.delete(id);
+        else {
+          if (ctx.selectedIds.size >= 2) {
+            const first = [...ctx.selectedIds][0];
+            ctx.selectedIds.delete(first);
+          }
+          ctx.selectedIds.add(id);
+        }
+        renderBanPicker();
+      };
+    });
+  }
+
+  async function confirmBan() {
+    const ctx = state.banContext;
+    const targetIds = ctx.mode === 'ikili' ? [...ctx.selectedIds] : [...ctx.itemIds];
+    if (ctx.mode === 'ikili' && targetIds.length !== 2) {
+      toast('Lütfen ikili yasak için tam olarak 2 parça seçin.', 'err');
+      return;
+    }
+    if (targetIds.length < 2) {
+      toast('En az 2 parça seçilmeli.', 'err');
+      return;
+    }
+    const sortedIds = [...new Set(targetIds)].sort();
+    const dup = state.blacklist.find((r) => r.Tur === ctx.mode && [...(r.Kiyafet_ID_Listesi || [])].sort().join('|') === sortedIds.join('|'));
+    if (dup) {
+      toast('Bu yasaklı kombin kuralı zaten kayıtlı.', '');
+      closeModal('modal-ban');
+      return;
+    }
+    const codes = sortedIds.map((id) => {
+      const it = state.items.find((x) => x.ID === id);
+      return it ? itemCodeLabel(it) : id;
+    });
+    const rule = {
+      Kural_ID: generateId('BLK'),
+      Tur: ctx.mode,
+      Kiyafet_ID_Listesi: sortedIds,
+      Kod_Listesi: codes,
+      Sebep: ($('ban-reason') ? $('ban-reason').value.trim() : ''),
+      Tarih: todayIso()
+    };
+    state.blacklist.unshift(rule);
+    saveLocal();
+    updateBlacklistBadges();
+    renderBlacklistManager();
+    closeModal('modal-ban');
+    toast(`🚫 Engellendi (${codes.join(' + ')}). Bir daha önerilmeyecek!`, 'ok');
+
+    if (state.settings.gasUrl) {
+      queueDriveTask(() => gasPost({ action: 'addBlacklist', rule }).catch(() => {}));
+    }
+    // If banned straight from an unworn Calendar card, automatically swap it to a fresh valid combo!
+    if (ctx.planId) {
+      const plan = state.plans.find((p) => p.Plan_ID === ctx.planId);
+      if (plan && !plan.Giyildi_Mi) {
+        await swapSinglePlan(plan.Plan_ID, false);
+      }
+    }
+  }
+
+  function deleteBlacklistRule(kuralId) {
+    state.blacklist = state.blacklist.filter((r) => r.Kural_ID !== kuralId);
+    saveLocal();
+    updateBlacklistBadges();
+    renderBlacklistManager();
+    toast('Engel kaldırıldı.', 'ok');
+    if (state.settings.gasUrl) {
+      queueDriveTask(() => gasPost({ action: 'deleteBlacklist', kuralId }).catch(() => {}));
+    }
+  }
+
+  function renderBlacklistManager() {
+    updateBlacklistBadges();
+    const renderCards = (rules, compact) => {
+      if (!rules.length) {
+        return '<p class="muted-small">Henüz engellenen kombin veya ikili yok.</p>';
+      }
+      return rules.map((r) => {
+        const chips = (r.Kiyafet_ID_Listesi || []).map((id, idx) => {
+          const it = state.items.find((x) => x.ID === id);
+          const code = (it && it.Kod) || (r.Kod_Listesi && r.Kod_Listesi[idx]) || id;
+          const name = it ? shortItemName(it['Adı'], 16) : 'Silinmiş';
+          const img = it ? itemImage(it) : makeGarmentSvg('', '', 'Gri', code);
+          return `<div class="blacklist-item-chip"><img src="${img}" alt="${escapeHtml(name)}"><span><strong class="code-tag">${escapeHtml(code)}</strong> ${compact ? '' : escapeHtml(name)}</span></div>`;
+        }).join('');
+        return `<div class="blacklist-row">
+          <div class="blacklist-row-head">
+            <div class="plan-meta-line">
+              <span class="badge ${r.Tur === 'ikili' ? 'badge-danger' : 'badge-warn'}">${r.Tur === 'ikili' ? 'İkili Yasak' : 'Tam Kombin'}</span>
+              <span class="muted-small">${escapeHtml(r.Tarih || '')}</span>
+            </div>
+            <button class="btn btn-sm btn-ghost" data-unban-id="${escapeHtml(r.Kural_ID)}" type="button">Engeli Kaldır</button>
+          </div>
+          <div class="blacklist-thumbs">${chips}</div>
+          ${r.Sebep ? `<div class="muted-small">Not: ${escapeHtml(r.Sebep)}</div>` : ''}
+        </div>`;
+      }).join('');
+    };
+
+    const preview = $('settings-blacklist-preview');
+    if (preview) {
+      preview.innerHTML = renderCards(state.blacklist.slice(0, 2), true);
+      preview.querySelectorAll('[data-unban-id]').forEach((b) => { b.onclick = () => deleteBlacklistRule(b.dataset.unbanId); });
+    }
+    const mgr = $('blacklist-mgr-list');
+    if (mgr) {
+      mgr.innerHTML = renderCards(state.blacklist, false);
+      mgr.querySelectorAll('[data-unban-id]').forEach((b) => { b.onclick = () => deleteBlacklistRule(b.dataset.unbanId); });
+    }
+  }
+
+  /* ---------- Floating Global AI Wardrobe Chat Drawer ---------- */
+  function openAiChat() {
+    if (!state.chatHistory.length) {
+      state.chatHistory.push({
+        role: 'assistant',
+        source: getGeminiKey() ? 'ai' : 'fallback',
+        text: 'Merhaba! Dolabındaki tüm parçalar, stok kodları (ör. GML-01), hava durumu ve yasaklı kurallarla ilgili bana istediğini sorabilirsin.',
+        referencedIds: [],
+        suggestedOutfitIds: []
+      });
+    }
+    renderChatMessages();
+    openModal('modal-ai-chat');
+    setTimeout(() => { if ($('ai-chat-input')) $('ai-chat-input').focus(); }, 180);
+  }
+
+  function renderChatMessages() {
+    const box = $('ai-chat-messages');
+    if (!box) return;
+    box.innerHTML = state.chatHistory.map((m, idx) => {
+      if (m.role === 'user') {
+        return `<div class="chat-bubble user">${escapeHtml(m.text)}</div>`;
+      }
+      const badge = m.source === 'ai'
+        ? '<span class="source-badge ai">✨ YZ Asistanı</span>'
+        : '<span class="source-badge fallback">⚙️ Yerel Yanıt</span>';
+      const refItems = (m.referencedIds || []).map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
+      const sugIds = (m.suggestedOutfitIds || []).filter((id) => state.items.some((x) => x.ID === id));
+      return `<div class="chat-bubble assistant">
+        <div class="chat-bubble-meta">${badge}</div>
+        <div>${escapeHtml(m.text).replace(/\n/g, '<br>')}</div>
+        ${refItems.length ? `<div class="chat-refs">${refItems.map((it) => `<button type="button" class="chat-ref-chip" data-chat-detail="${escapeHtml(it.ID)}"><img src="${itemImage(it)}" alt="${escapeHtml(it['Adı'])}"><strong>${escapeHtml(itemCodeLabel(it))}</strong><span>${escapeHtml(shortItemName(it['Adı'], 16))}</span></button>`).join('')}</div>` : ''}
+        ${sugIds.length >= 2 ? `<div class="chat-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-chat-plan="${idx}">Takvime Ekle</button>
+          <button type="button" class="btn btn-sm btn-silver" data-chat-mq="${idx}">Mankende Gör</button>
+          <button type="button" class="btn btn-sm btn-danger-ghost" data-chat-ban="${idx}">🚫</button>
+        </div>` : ''}
+      </div>`;
+    }).join('');
+    box.querySelectorAll('[data-chat-detail]').forEach((b) => { b.onclick = () => openDetailModal(b.dataset.chatDetail); });
+    box.querySelectorAll('[data-chat-plan]').forEach((b) => {
+      b.onclick = () => {
+        const msg = state.chatHistory[Number(b.dataset.chatPlan)];
+        if (msg) { closeModal('modal-ai-chat'); openPlanModal({ date: todayIso(), slot: 'Ana Kombin', itemIds: msg.suggestedOutfitIds }); }
+      };
+    });
+    box.querySelectorAll('[data-chat-mq]').forEach((b) => {
+      b.onclick = () => {
+        const msg = state.chatHistory[Number(b.dataset.chatMq)];
+        if (msg) { closeModal('modal-ai-chat'); openMannequinModal(null, msg.suggestedOutfitIds, 'YZ Sohbet Kombini'); }
+      };
+    });
+    box.querySelectorAll('[data-chat-ban]').forEach((b) => {
+      b.onclick = () => {
+        const msg = state.chatHistory[Number(b.dataset.chatBan)];
+        if (msg) openBanModal(msg.suggestedOutfitIds, null);
+      };
+    });
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function buildLocalChatReply(userText) {
+    const q = userText.toLowerCase();
+    const clean = state.items.filter(isItemClean);
+    // Stock code lookup (e.g. "gml-03")
+    const codeMatch = userText.toUpperCase().match(/\b([A-Z]{2,4}-\d{1,3})\b/);
+    if (codeMatch) {
+      const target = state.items.find((i) => String(i.Kod || '').toUpperCase() === codeMatch[1]);
+      if (target) {
+        const partners = clean.filter((i) => i.ID !== target.ID && i.Kategori !== target.Kategori && !isOutfitBlacklisted([target.ID, i.ID], state.blacklist));
+        const bottom = partners.find((i) => i.Kategori === 'Alt Giyim');
+        const shoe = partners.find((i) => i.Kategori === 'Ayakkabı');
+        const suggested = [target.ID, bottom?.ID, shoe?.ID].filter(Boolean);
+        return {
+          text: `${target.Kod} • ${target['Adı']} (${target.Renk}, ${target.Tarz}) için en uygun temiz eşleşmeler: ${partners.slice(0, 3).map((x) => `${x.Kod} ${x['Adı']}`).join(', ')}.`,
+          referencedIds: [target.ID, ...partners.slice(0, 3).map((x) => x.ID)],
+          suggestedOutfitIds: suggested.length >= 2 ? suggested : []
+        };
+      }
+    }
+    if (/en az|giyilme|unutulan/.test(q)) {
+      const pool = q.includes('tişört') ? state.items.filter((i) => String(i.Alt_Kategori || '').toLowerCase().includes('tişört')) : state.items.filter(isItemActivePool);
+      const least = [...pool].sort((a, b) => Number(a.Giyilme_Sayisi || 0) - Number(b.Giyilme_Sayisi || 0)).slice(0, 4);
+      return {
+        text: least.length
+          ? `En az giyilen parçalar: ${least.map((x) => `${x.Kod} ${x['Adı']} (${x.Giyilme_Sayisi || 0}×)`).join(', ')}.`
+          : 'Eşleşen parça bulunamadı.',
+        referencedIds: least.map((x) => x.ID),
+        suggestedOutfitIds: []
+      };
+    }
+    if (/kirli|yıka|eski|arşiv/.test(q)) {
+      const dirty = state.items.filter((i) => Number(i.Kirli_Adet || 0) > 0);
+      const arch = state.items.filter((i) => Number(i.Eski_Adet || 0) > 0);
+      return {
+        text: `Şu an ${dirty.length} modelde kirli adet, ${arch.length} modelde eski/arşiv adet bulunuyor.` +
+          (dirty.length ? `\nKirliler: ${dirty.slice(0, 5).map((x) => `${x.Kod} ${x['Adı']} (${x.Kirli_Adet}k)`).join(', ')}.` : ''),
+        referencedIds: dirty.slice(0, 4).map((x) => x.ID),
+        suggestedOutfitIds: []
+      };
+    }
+    const pick = pickOutfitForDay({ dateIso: todayIso(), occasionText: userText, usedTopIds: [], usedBottomHistory: [], sameDayIds: [], excludedSignatures: [] });
+    const pcs = pick.itemIds.map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
+    return {
+      text: `${pick.reason}\nÖnerim: ${pcs.map((x) => `${x.Kod} ${x['Adı']}`).join(', ')}.`,
+      referencedIds: pick.itemIds,
+      suggestedOutfitIds: pick.itemIds
+    };
+  }
+
+  async function sendAiChatMessage(text) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) return;
+    state.chatHistory.push({ role: 'user', text: cleanText });
+    if ($('ai-chat-input')) $('ai-chat-input').value = '';
+    const sendBtn = $('btn-ai-chat-send');
+    if (sendBtn) { sendBtn.disabled = true; sendBtn.textContent = '...'; }
+    renderChatMessages();
+
+    let replyObj = null;
+    if (isLikelyValidGeminiKey(getGeminiKey())) {
+      try {
+        const cur = state.weather?.current;
+        const wMeta = cur ? (WMO_MAP[cur.code] || { text: 'Bulutlu' }) : null;
+        const catalog = state.items.map((i) => ({
+          id: i.ID, kod: itemCodeLabel(i), ad: i['Adı'], kat: i.Kategori, alt: i.Alt_Kategori,
+          renk: i.Renk, mevsim: i.Mevsim, tarz: i.Tarz, temiz: i.Temiz_Adet, kirli: i.Kirli_Adet,
+          eski: i.Eski_Adet, giyilme: Number(i.Giyilme_Sayisi || 0)
+        }));
+        const recent = state.chatHistory.slice(-6).map((m) => `${m.role === 'user' ? 'Kullanıcı' : 'Asistan'}: ${m.text}`).join('\n');
+        const prompt = `Sen "Kılık" adlı erkek gardırop asistanısın. Kısa, net, pratik ve Türkçe konuş.
+Kullanıcı boyu: ${state.settings.Boy || 183} cm, şehir: ${state.settings.Sehir || 'İstanbul/Sultanbeyli'}.
+Güncel hava: ${cur ? `${cur.temp}°C (${wMeta.text})` : 'Bilinmiyor'}.
+YASAKLI / KARA LİSTE KURALLARI (asla önerme):
+${formatBlacklistForPrompt()}
+KURALLAR:
+- Bahsettiğin her kıyafeti mutlaka Stok Kodu + Adı ile an (ör. GML-03 Kırmızı Ekose Gömlek).
+- SADECE JSON döndür: {"reply":"Türkçe yanıt","referencedIds":["ID1"],"suggestedOutfitIds":["ID1","ID2"]}
+- suggestedOutfitIds içine sadece bir kombin öneriyorsan ve hepsi TEMİZ (temiz > 0) ise ID'leri koy, aksi halde [] bırak.
+Sohbet geçmişi:
+${recent}
+Tüm dolap envanteri:
+${JSON.stringify(catalog)}`;
+        const ai = await callGemini([{ text: prompt }], true);
+        if (ai && ai.reply) {
+          replyObj = {
+            role: 'assistant',
+            source: 'ai',
+            text: String(ai.reply),
+            referencedIds: [...new Set((ai.referencedIds || []).map(String))].filter((id) => state.items.some((x) => x.ID === id)).slice(0, 8),
+            suggestedOutfitIds: [...new Set((ai.suggestedOutfitIds || []).map(String))].filter((id) => state.items.some((x) => x.ID === id && isItemClean(x)))
+          };
+          if (replyObj.suggestedOutfitIds.length >= 2 && isOutfitBlacklisted(replyObj.suggestedOutfitIds, state.blacklist)) {
+            replyObj.suggestedOutfitIds = [];
+          }
+        }
+      } catch (err) {
+        toast('Sohbet YZ hatası — yerel yanıt kullanıldı: ' + String(err.message || '').slice(0, 60), 'err');
+      }
+    }
+    if (!replyObj) {
+      const local = buildLocalChatReply(cleanText);
+      replyObj = { role: 'assistant', source: 'fallback', ...local };
+    }
+    state.chatHistory.push(replyObj);
+    if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = 'Gönder'; }
+    renderChatMessages();
+  }
   /* ---------- AI Auto-Tag, Combo & Shopping ---------- */
   async function runAiAutoTag(silentNoKey) {
     if (!state.pendingItemImage) { if (!silentNoKey) toast('Önce bir kıyafet fotoğrafı yükleyin.', 'err'); return; }
@@ -1981,7 +2716,13 @@ CRITICAL RULES:
         { text: `Bu erkek kıyafet fotoğrafını incele ve SADECE JSON döndür: {"name":"kısa Türkçe ad","category":"Üst Giyim|Alt Giyim|Dış Giyim|Ayakkabı|Aksesuar","subCategory":"uygun alt kategori","color":"Türkçe renk","season":"Yaz|Kış|Mevsimlik","style":"Günlük|Spor|Şık|İş","tags":"3-4 etiket"}` }
       ], true);
       if (json.name) $('item-name').value = json.name;
-      if (json.category && CATEGORIES[json.category]) { $('item-category').value = json.category; populateSubcategories(json.category, json.subCategory); }
+      if (json.category && CATEGORIES[json.category]) {
+        $('item-category').value = json.category;
+        populateSubcategories(json.category, json.subCategory);
+        if (!state.itemCodeManuallyEdited && !$('item-id').value && $('item-code')) {
+          $('item-code').value = generateNextStockCode(json.category, json.subCategory || $('item-subcategory').value);
+        }
+      }
       if (json.color) $('item-color').value = json.color;
       if (json.season) $('item-season').value = json.season;
       if (json.style) $('item-style').value = json.style;
@@ -2003,28 +2744,58 @@ CRITICAL RULES:
     const btn = $('btn-ai-generate-combo');
     btn.disabled = true; btn.textContent = 'Düşünülüyor...';
     let result;
+    let fallbackNote = '';
     try {
       if (isLikelyValidGeminiKey(getGeminiKey()) && cleanItems.length > 0) {
-        const catalog = cleanItems.map((i) => ({ id: i.ID, ad: i['Adı'], kat: i.Kategori, alt: i.Alt_Kategori, renk: i.Renk, mevsim: i.Mevsim, tarz: i.Tarz, temiz: i.Temiz_Adet }));
-        const ai = await callGemini([{ text: `Kullanıcı ${state.settings.Boy || 183} cm erkek. İstek: "${prompt}". Hava: ${w ? w.max + '°C/' + w.min + '°C' : 'Bilinmiyor'}. SADECE şu temiz parçalardan seç ve JSON döndür: {"title":"","eventName":"","itemIds":["ID1"],"reason":""}. Dolap: ${JSON.stringify(catalog)}` }], true);
-        const validIds = (ai.itemIds || []).filter((id) => cleanItems.some((c) => c.ID === id));
-        if (validIds.length >= 2) result = { title: ai.title || 'AI Stil Önerisi', eventName: ai.eventName || 'AI Kombini', itemIds: validIds, reason: ai.reason || '' };
+        const catalog = cleanItems.map((i) => ({ id: i.ID, kod: itemCodeLabel(i), ad: i['Adı'], kat: i.Kategori, alt: i.Alt_Kategori, renk: i.Renk, mevsim: i.Mevsim, tarz: i.Tarz, temiz: i.Temiz_Adet }));
+        const ai = await callGemini([{
+          text: `Kullanıcı ${state.settings.Boy || 183} cm erkek. İstek: "${prompt}". Hava: ${w ? w.max + '°C/' + w.min + '°C' : 'Bilinmiyor'}.
+YASAKLI / KARA LİSTE KURALLARI (ASLA kullanma):
+${formatBlacklistForPrompt()}
+SADECE şu temiz parçalardan seç ve JSON döndür: {"title":"","eventName":"","itemIds":["ID1"],"reason":"1 cümlelik Türkçe sebep"}. Dolap: ${JSON.stringify(catalog)}`
+        }], true);
+        const validIds = [...new Set((ai.itemIds || []).map(String))].filter((id) => cleanItems.some((c) => c.ID === id));
+        if (validIds.length >= 2 && !isOutfitBlacklisted(validIds, state.blacklist)) {
+          result = { title: ai.title || 'AI Stil Önerisi', eventName: ai.eventName || 'AI Kombini', itemIds: validIds, source: 'ai', reason: ai.reason || 'Gemini YZ hava ve stil uyumuna göre seçti.' };
+        } else {
+          fallbackNote = 'YZ önerisi temiz stok/kara liste filtresine takıldı.';
+        }
+      } else {
+        fallbackNote = 'Gemini API anahtarı tanımlı değil.';
       }
-      if (!result) result = pickOutfitForDay({ dateIso, occasionText: prompt, usedTopIds: [], usedBottomHistory: [], sameDayIds: [], excludedSignatures: [] });
+      if (!result) {
+        result = pickOutfitForDay({ dateIso, occasionText: prompt, usedTopIds: [], usedBottomHistory: [], sameDayIds: [], excludedSignatures: [] });
+        toast(`⚙️ Hızlı eşleşme kullanıldı (${fallbackNote})`, '');
+      }
     } catch (err) {
       result = pickOutfitForDay({ dateIso, occasionText: prompt, usedTopIds: [], usedBottomHistory: [], sameDayIds: [], excludedSignatures: [] });
+      toast(`⚙️ Gemini erişilemedi — hızlı eşleşme gösteriliyor.`, 'err');
     } finally { btn.disabled = false; btn.textContent = 'Kombin Oluştur'; }
 
     const pcs = result.itemIds.map((id) => state.items.find((x) => x.ID === id)).filter(Boolean);
+    const badgeHtml = result.source === 'ai'
+      ? '<span class="source-badge ai">✨ YZ Önerisi</span>'
+      : '<span class="source-badge fallback">⚙️ Hızlı Eşleşme</span>';
     $('ai-combo-result').innerHTML = `
       <article class="glass-card">
         <div class="card-head"><div><div class="eyebrow gold">Önerilen Kombin</div><h3 class="card-title">${escapeHtml(result.title)}</h3></div><span class="badge badge-ok">${pcs.length} parça</span></div>
+        <div class="plan-meta-line mb-12">${badgeHtml}</div>
         <p class="muted-small mb-12">${escapeHtml(result.reason)}</p>
-        <div class="match-grid mb-12">${pcs.map((p) => `<div class="match-chip"><img src="${itemImage(p)}" alt="${escapeHtml(p['Adı'])}"><span>${escapeHtml(p['Adı'])}</span></div>`).join('')}</div>
-        <div class="btn-group"><button class="btn btn-primary" id="btn-save-ai-combo" type="button">Takvime Ekle (${escapeHtml(dateIso)})</button><button class="btn btn-silver" id="btn-mq-ai-combo" type="button">Mankende Gör</button></div>
+        <div class="match-grid mb-12">${pcs.map((p) => `<div class="match-chip" data-detail-id="${escapeHtml(p.ID)}" style="cursor:pointer"><img src="${itemImage(p)}" alt="${escapeHtml(p['Adı'])}"><span><strong>${escapeHtml(itemCodeLabel(p))}</strong> ${escapeHtml(shortItemName(p['Adı'], 14))}</span></div>`).join('')}</div>
+        <div class="btn-group">
+          <button class="btn btn-primary" id="btn-save-ai-combo" type="button">Takvime Ekle (${escapeHtml(dateIso)})</button>
+          <button class="btn btn-silver" id="btn-mq-ai-combo" type="button">Mankende Gör</button>
+          <button class="btn btn-danger-ghost" id="btn-ban-ai-combo" type="button">🚫 Bir Daha Yapma</button>
+        </div>
       </article>`;
-    $('btn-save-ai-combo').onclick = () => { openPlanModal({ date: dateIso, slot, itemIds: result.itemIds }); $('plan-event-name').value = result.eventName || result.title; };
+    $('ai-combo-result').querySelectorAll('[data-detail-id]').forEach((el) => { el.onclick = () => openDetailModal(el.dataset.detailId); });
+    $('btn-save-ai-combo').onclick = () => {
+      openPlanModal({ date: dateIso, slot, itemIds: result.itemIds });
+      $('plan-event-name').value = result.eventName || result.title;
+      state._pendingPlanMeta = { Kaynak: result.source, Sebep: result.reason };
+    };
     $('btn-mq-ai-combo').onclick = () => openMannequinModal(null, result.itemIds, result.title);
+    $('btn-ban-ai-combo').onclick = () => openBanModal(result.itemIds, null);
   }
 
   async function runShoppingScorer() {
@@ -2104,12 +2875,42 @@ CRITICAL RULES:
       };
     });
 
-    // Item Modal + Quantity Stepper
+    // Item Modal + Quantity Stepper + Auto Stock Code
     $('btn-add-item-top').onclick = () => openItemModal(null);
     $('fab-add-item').onclick = () => openItemModal(null);
+    if ($('fab-ai-chat')) $('fab-ai-chat').onclick = openAiChat;
+    if ($('btn-ai-chat-clear')) $('btn-ai-chat-clear').onclick = () => { state.chatHistory = []; openAiChat(); };
+    if ($('form-ai-chat')) $('form-ai-chat').addEventListener('submit', (e) => { e.preventDefault(); sendAiChatMessage($('ai-chat-input').value); });
+    document.querySelectorAll('#ai-chat-chips [data-chatq]').forEach((chip) => { chip.onclick = () => sendAiChatMessage(chip.dataset.chatq); });
+
+    // Blacklist UI bindings
+    if ($('btn-cal-blacklist')) $('btn-cal-blacklist').onclick = () => { renderBlacklistManager(); openModal('modal-blacklist-mgr'); };
+    if ($('btn-open-blacklist-mgr')) $('btn-open-blacklist-mgr').onclick = () => { renderBlacklistManager(); openModal('modal-blacklist-mgr'); };
+    document.querySelectorAll('#ban-mode-tabs .seg-btn').forEach((btn) => {
+      btn.onclick = () => {
+        state.banContext.mode = btn.dataset.banmode;
+        document.querySelectorAll('#ban-mode-tabs .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        renderBanPicker();
+      };
+    });
+    if ($('btn-confirm-ban')) $('btn-confirm-ban').onclick = confirmBan;
+
     $('btn-qty-minus').onclick = () => { $('item-qty').value = Math.max(1, (parseInt($('item-qty').value, 10) || 1) - 1); };
     $('btn-qty-plus').onclick = () => { $('item-qty').value = Math.min(30, (parseInt($('item-qty').value, 10) || 1) + 1); };
-    $('item-category').addEventListener('change', (e) => { populateSubcategories(e.target.value); saveItemDraft(); });
+    if ($('item-code')) $('item-code').addEventListener('input', () => { state.itemCodeManuallyEdited = true; });
+    $('item-category').addEventListener('change', (e) => {
+      populateSubcategories(e.target.value);
+      if (!state.itemCodeManuallyEdited && !$('item-id').value && $('item-code')) {
+        $('item-code').value = generateNextStockCode(e.target.value, $('item-subcategory').value);
+      }
+      saveItemDraft();
+    });
+    $('item-subcategory').addEventListener('change', (e) => {
+      if (!state.itemCodeManuallyEdited && !$('item-id').value && $('item-code')) {
+        $('item-code').value = generateNextStockCode($('item-category').value, e.target.value);
+      }
+      saveItemDraft();
+    });
     $('item-season').addEventListener('change', syncConditionChipsFromFields);
     $('item-style').addEventListener('change', syncConditionChipsFromFields);
     $('form-item').addEventListener('submit', handleItemSubmit);
@@ -2223,10 +3024,12 @@ CRITICAL RULES:
     $('btn-mq-render').onclick = () => { state.aiGeneratedUrls.ai = ''; renderMannequinStage('ai', [...state.selectedMqItemIds], true); };
     $('btn-mq-ai-tryon').onclick = () => runRealisticAiTryOn('ai', [...state.selectedMqItemIds], '');
     $('btn-mq-save-cal').onclick = () => openPlanModal({ date: todayIso(), slot: 'Ana Kombin', itemIds: [...state.selectedMqItemIds] });
+    if ($('btn-mq-ban')) $('btn-mq-ban').onclick = () => openBanModal([...state.selectedMqItemIds], null);
 
     // Modal Mannequin Actions
     $('btn-modal-mq-instant').onclick = () => { state.aiGeneratedUrls.modal = ''; renderMannequinStage('modal', state.activeModalMqItemIds, true); };
     $('btn-modal-mq-ai').onclick = () => runRealisticAiTryOn('modal', state.activeModalMqItemIds, state.activeModalMqPlanId);
+    if ($('btn-modal-mq-ban')) $('btn-modal-mq-ban').onclick = () => openBanModal(state.activeModalMqItemIds, state.activeModalMqPlanId);
     $('btn-modal-mq-save').onclick = () => {
       if (state.activeModalMqPlanId) {
         closeModal('modal-mannequin');

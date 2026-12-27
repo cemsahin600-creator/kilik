@@ -1899,3 +1899,377 @@ textarea { resize: vertical; }
 @media (min-width: 1200px) {
   .wardrobe-grid { grid-template-columns: repeat(5, 1fr); }
 }
+
+/* ==========================================================================
+   KILIK v7 — Stock Codes, Calendar Piece Chips, Source Badges,
+   Blacklist Manager & Global Floating AI Chat Drawer
+   ========================================================================== */
+
+/* Stock Code Badge / Pill */
+.item-code-pill {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(10, 11, 13, 0.78);
+  color: #e5c65c;
+  border: 1px solid rgba(212, 175, 55, 0.35);
+  backdrop-filter: blur(6px);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.code-tag {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--gold-soft);
+  color: var(--gold);
+  border: 1px solid rgba(212, 175, 55, 0.28);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  white-space: nowrap;
+}
+
+/* Calendar Direct Piece List + Source Badge + Reason */
+.source-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.source-badge.ai {
+  background: rgba(212, 175, 55, 0.16);
+  color: var(--gold);
+  border: 1px solid rgba(212, 175, 55, 0.38);
+}
+.source-badge.fallback {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-strong);
+}
+.source-badge.manual {
+  background: rgba(96, 165, 250, 0.14);
+  color: #93c5fd;
+  border: 1px solid rgba(96, 165, 250, 0.3);
+}
+.plan-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.plan-reason {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  line-height: 1.38;
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--bg-hover);
+  border-left: 2px solid var(--gold);
+}
+.plan-reason.fallback {
+  border-left-color: var(--muted);
+}
+
+.cal-piece-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+  gap: 6px;
+}
+.cal-piece-chip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 7px;
+  border-radius: 10px;
+  background: var(--bg-card-solid);
+  border: 1px solid var(--border);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.cal-piece-chip:hover {
+  border-color: var(--gold);
+  background: var(--bg-hover);
+}
+.cal-piece-chip img {
+  width: 36px;
+  height: 44px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+}
+.cal-piece-chip-info {
+  min-width: 0;
+  flex: 1;
+}
+.cal-piece-code {
+  display: block;
+  font-size: 0.62rem;
+  font-weight: 700;
+  color: var(--gold);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  line-height: 1.2;
+}
+.cal-piece-name {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.28;
+}
+
+/* Blacklist Picker & Manager */
+.ban-pick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 8px;
+}
+.ban-pick-card {
+  position: relative;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  text-align: center;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.15s ease, opacity 0.15s ease;
+}
+.ban-pick-card.selected {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 1px rgba(248, 113, 113, 0.45);
+  background: var(--danger-soft);
+}
+.ban-pick-card img {
+  width: 100%;
+  aspect-ratio: 4 / 5;
+  border-radius: 7px;
+  object-fit: cover;
+  margin-bottom: 4px;
+}
+.ban-pick-card span {
+  display: block;
+  font-size: 0.66rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.blacklist-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.blacklist-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elev);
+  border: 1px solid rgba(248, 113, 113, 0.25);
+}
+.blacklist-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.blacklist-thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.blacklist-item-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 4px;
+  border-radius: 9px;
+  background: var(--bg-card-solid);
+  border: 1px solid var(--border);
+  font-size: 0.72rem;
+}
+.blacklist-item-chip img {
+  width: 30px;
+  height: 36px;
+  border-radius: 5px;
+  object-fit: cover;
+}
+
+/* Global Floating Round AI Chat FAB */
+.fab-ai-chat {
+  position: fixed;
+  right: 18px;
+  bottom: calc(var(--bottom-nav-h) + env(safe-area-inset-bottom) + 16px);
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  background: linear-gradient(145deg, #1b1f29, #0c0d11);
+  color: #f3d26a;
+  border: 1.5px solid rgba(212, 175, 55, 0.55);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.08) inset;
+  font-size: 1.38rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 46;
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
+}
+.fab-ai-chat:hover {
+  transform: translateY(-2px) scale(1.04);
+  box-shadow: 0 16px 32px rgba(0, 0, 0, 0.65), 0 0 16px rgba(212, 175, 55, 0.25);
+}
+.fab-ai-chat:active { transform: scale(0.95); }
+[data-theme="light"] .fab-ai-chat {
+  background: linear-gradient(145deg, #1c1f26, #0f1115);
+  color: #f3d26a;
+}
+
+/* Keep Wardrobe + FAB cleanly stacked ABOVE the AI Chat FAB */
+#fab-add-item {
+  bottom: calc(var(--bottom-nav-h) + env(safe-area-inset-bottom) + 80px);
+  right: 18px;
+  width: 54px;
+  height: 54px;
+  z-index: 45;
+}
+
+@media (min-width: 900px) {
+  .fab-ai-chat {
+    bottom: 24px;
+    right: 26px;
+    width: 58px;
+    height: 58px;
+  }
+}
+
+/* AI Chat Drawer */
+.modal-sheet-chat {
+  max-width: 560px;
+  height: min(82vh, 660px);
+  max-height: 88vh;
+}
+.chat-head-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.chat-head-meta h3 { margin: 0; }
+.chat-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.chat-quick-chips {
+  display: flex;
+  gap: 6px;
+  padding: 9px 14px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  scrollbar-width: none;
+}
+.chat-quick-chips::-webkit-scrollbar { display: none; }
+.chat-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.chat-bubble {
+  max-width: 88%;
+  padding: 10px 13px;
+  border-radius: 16px;
+  font-size: 0.86rem;
+  line-height: 1.44;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.chat-bubble.user {
+  align-self: flex-end;
+  background: var(--text);
+  color: var(--bg);
+  border-bottom-right-radius: 5px;
+}
+.chat-bubble.assistant {
+  align-self: flex-start;
+  background: var(--bg-elev);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-bottom-left-radius: 5px;
+  width: fit-content;
+}
+.chat-bubble-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.chat-refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+.chat-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 4px;
+  border-radius: 999px;
+  background: var(--bg-card-solid);
+  border: 1px solid var(--border-strong);
+  font-size: 0.72rem;
+  color: var(--text);
+  cursor: pointer;
+}
+.chat-ref-chip:hover { border-color: var(--gold); }
+.chat-ref-chip img {
+  width: 22px;
+  height: 26px;
+  border-radius: 999px;
+  object-fit: cover;
+}
+.chat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+.chat-input-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.chat-input-bar input {
+  flex: 1;
+  min-width: 0;
+}
+
+@media (max-width: 480px) {
+  .cal-piece-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .plan-slot-actions .btn-sm { padding: 6px 9px; font-size: 0.74rem; }
+  .mannequin-static-stage { max-width: 100%; }
+}
+

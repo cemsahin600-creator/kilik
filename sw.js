@@ -1,5 +1,5 @@
-/* Kılık PWA Service Worker v6 — Relative paths for GitHub Pages compatibility */
-const CACHE_NAME = 'kilik-pwa-v6';
+/* Kılık PWA Service Worker v7 — Relative paths for GitHub Pages compatibility */
+const CACHE_NAME = 'kilik-pwa-v7';
 
 const STATIC_ASSETS = [
   './',
