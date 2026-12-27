@@ -109,7 +109,8 @@
       lat: 40.9607,
       lon: 29.2707,
       Boy: '183',
-      Tema: 'Koyu'
+      Tema: 'Koyu',
+      noRepeatWeek: true
     },
     weather: { updatedAt: 0, current: null, daily: {} },
     activeView: 'dashboard',
@@ -1282,9 +1283,10 @@ CRITICAL RULES:
   /* ---------- Smart Weekly Rotation (uses Temiz_Adet > 0!) ---------- */
   function isRainyCode(code) { return [51, 53, 55, 61, 63, 65, 80, 81, 82, 95].includes(Number(code)); }
 
-  function pickOutfitForDay({ dateIso, occasionText, usedTopIds, usedBottomHistory, sameDayIds, excludedSignatures }) {
+  function pickOutfitForDay({ dateIso, occasionText, usedTopIds, usedBottomHistory, sameDayIds, excludedSignatures, noRepeat }) {
     const clean = state.items.filter(isItemClean);
     if (!clean.length) return { title: 'Temiz Parça Yok', itemIds: [], reason: 'Temiz adedi > 0 olan kıyafet bulunamadı.', eventName: 'Günlük Kombin' };
+    const noRepeatStrict = noRepeat !== undefined ? Boolean(noRepeat) : Boolean(state.settings.noRepeatWeek);
 
     const w = state.weather && state.weather.daily && state.weather.daily[dateIso];
     const temp = w ? Math.round((w.max + w.min) / 2) : (state.weather?.current?.temp ?? 12);
@@ -1323,11 +1325,13 @@ CRITICAL RULES:
       if (sameSet.has(item.ID)) s -= 60;
       if (item.Kategori === 'Üst Giyim' && topUsedSet.has(item.ID)) {
         // Multi-qty items (e.g. 3x black tee) can still be reused more gently if clean count > 1
-        s -= Number(item.Temiz_Adet || 1) > 1 ? 12 : 45;
+        if (noRepeatStrict && Number(item.Temiz_Adet || 1) <= 1) s -= 120;
+        else s -= Number(item.Temiz_Adet || 1) > 1 ? 12 : 45;
       }
       if (item.Kategori === 'Alt Giyim') {
         const lastIdx = bottomHist.lastIndexOf(item.ID);
-        if (lastIdx === bottomHist.length - 1 && bottomHist.length > 0) s -= 40;
+        if (noRepeatStrict && lastIdx !== -1 && Number(item.Temiz_Adet || 1) <= 1) s -= 100;
+        else if (lastIdx === bottomHist.length - 1 && bottomHist.length > 0) s -= 40;
         else if (lastIdx !== -1) s -= 10 * (bottomHist.length - lastIdx <= 2 ? 2 : 1);
       }
       s += Math.max(0, 6 - Number(item.Giyilme_Sayisi || 0) * 0.25);
@@ -1605,6 +1609,7 @@ CRITICAL RULES:
     const monD = parseIso(monIso);
     const sunD = parseIso(sunIso);
     if ($('cal-week-label')) $('cal-week-label').textContent = `${monD.getDate()} ${TR_MONTHS[monD.getMonth()]} — ${sunD.getDate()} ${TR_MONTHS[sunD.getMonth()]} ${sunD.getFullYear()}`;
+    if ($('cal-no-repeat-toggle')) $('cal-no-repeat-toggle').checked = state.settings.noRepeatWeek !== false;
     const wrap = $('calendar-days');
     if (!wrap) return;
     const today = todayIso();
@@ -1695,15 +1700,16 @@ CRITICAL RULES:
     });
   }
 
-  async function fillEntireWeek() {
+  async function fillEntireWeek(onlyEmpty) {
     const cleanItems = state.items.filter(isItemClean);
     if (!cleanItems.length) { toast('Dolabınızda temiz kıyafet (Temiz_Adet > 0) yok.', 'err'); return; }
+    const noRepeat = state.settings.noRepeatWeek !== false;
     const monIso = getMondayIso(state.weekOffset);
     const weekDates = Array.from({ length: 7 }, (_, i) => addDays(monIso, i));
     const existingMain = state.plans.filter((p) => weekDates.includes(p.Tarih) && p.Zaman_Dilimi === 'Ana Kombin');
     const unwornExisting = existingMain.filter((p) => !p.Giyildi_Mi);
     let overwriteUnworn = false;
-    if (existingMain.length > 0 && unwornExisting.length > 0) {
+    if (!onlyEmpty && existingMain.length > 0 && unwornExisting.length > 0) {
       if (existingMain.length >= 7) {
         if (!confirm('Bu hafta zaten tamamen dolu. "Giyildi" işaretlenmemiş günler yeniden oluşturulsun mu?')) return;
         overwriteUnworn = true;
@@ -1755,7 +1761,7 @@ CRITICAL RULES:
         const prompt = `Sen erkek stil danışmanısın. Kullanıcı ${state.settings.Boy || 183} cm, şehir: ${state.settings.Sehir || 'İstanbul/Sultanbeyli'}.
 Aşağıdaki günler için SADECE verilen TEMİZ kıyafetlerden haftalık kombin planı oluştur.
 KURALLAR:
-1. Üst giyimleri haftaya dengeli dağıt, art arda aynı pantolonu seçme (temiz adet > 1 değilse).
+1. ${noRepeat ? 'HAFTALIK TEKRARSIZ MOD AÇIK: temiz adedi 1 olan üst ve alt giyimleri aynı hafta içinde KESİNLİKLE tekrar kullanma; bu hafta zaten kullanılan ID\'ler: ' + JSON.stringify([...new Set([...usedTopIds, ...usedBottomHistory])]) : 'Üst giyimleri haftaya dengeli dağıt, art arda aynı pantolonu seçme (temiz adet > 1 değilse).'}
 2. Hava durumuna (sıcaklık ve yağış) ve hafta içi/sonu tarzına dikkat et.
 3. YASAKLI / KARA LİSTE KURALLARINA KESİNLİKLE UY — yasaklı ikilileri veya kombinleri ASLA üretme:
 ${formatBlacklistForPrompt()}
@@ -1794,7 +1800,7 @@ Temiz Dolap: ${JSON.stringify(catalog)}`;
         aiCount++;
       } else {
         const sameDayIds = state.plans.filter((p) => p.Tarih === iso && p.Zaman_Dilimi !== 'Ana Kombin').flatMap((p) => p.Kiyafet_ID_Listesi || []);
-        const fb = pickOutfitForDay({ dateIso: iso, occasionText: '', usedTopIds, usedBottomHistory, sameDayIds, excludedSignatures: [] });
+        const fb = pickOutfitForDay({ dateIso: iso, occasionText: '', usedTopIds, usedBottomHistory, sameDayIds, excludedSignatures: [], noRepeat });
         chosen = { eventName: fb.eventName, itemIds: fb.itemIds, reason: fb.reason, source: 'fallback' };
         fallbackCount++;
       }
@@ -2535,6 +2541,48 @@ Temiz Dolap: ${JSON.stringify(catalog)}`;
   }
 
   /* ---------- Floating Global AI Wardrobe Chat Drawer ---------- */
+  function hideChatCodeSuggest() {
+    const bar = $('ai-chat-code-suggest');
+    if (bar) { bar.classList.add('hidden'); bar.innerHTML = ''; }
+  }
+
+  function updateChatCodeSuggest() {
+    const inp = $('ai-chat-input');
+    const bar = $('ai-chat-code-suggest');
+    if (!inp || !bar) return;
+    const val = inp.value;
+    const m = val.match(/(?:^|\s)([a-zA-ZçğıöşüÇĞİÖŞÜ]{1,4}-?\d{0,3})$/);
+    if (!m) { hideChatCodeSuggest(); return; }
+    const token = m[1].toUpperCase();
+    // Only trigger when token looks like a stock code prefix (starts with a known prefix or contains '-')
+    const matches = state.items
+      .filter((it) => {
+        const code = String(it.Kod || '').toUpperCase();
+        if (!code) return false;
+        return code.startsWith(token) || (token.includes('-') && code.includes(token));
+      })
+      .slice(0, 6);
+    if (!matches.length) { hideChatCodeSuggest(); return; }
+    bar.innerHTML = matches.map((it) => `
+      <button type="button" class="chat-code-chip" data-insert-code="${escapeHtml(it.Kod)}" title="${escapeHtml(it.Kod + ' • ' + it['Adı'])}">
+        <img src="${itemImage(it)}" alt="${escapeHtml(it['Adı'])}">
+        <strong>${escapeHtml(it.Kod)}</strong>
+        <span>${escapeHtml(shortItemName(it['Adı'], 14))}</span>
+      </button>`).join('');
+    bar.classList.remove('hidden');
+    bar.querySelectorAll('[data-insert-code]').forEach((btn) => {
+      btn.onclick = () => {
+        const code = btn.dataset.insertCode;
+        inp.value = inp.value.replace(/(?:^|\s)([a-zA-ZçğıöşüÇĞİÖŞÜ]{1,4}-?\d{0,3})$/, (full, tok) => {
+          const lead = full.slice(0, full.length - tok.length);
+          return `${lead}${code} `;
+        });
+        hideChatCodeSuggest();
+        inp.focus();
+      };
+    });
+  }
+
   function openAiChat() {
     if (!state.chatHistory.length) {
       state.chatHistory.push({
@@ -2880,7 +2928,15 @@ SADECE şu temiz parçalardan seç ve JSON döndür: {"title":"","eventName":"",
     $('fab-add-item').onclick = () => openItemModal(null);
     if ($('fab-ai-chat')) $('fab-ai-chat').onclick = openAiChat;
     if ($('btn-ai-chat-clear')) $('btn-ai-chat-clear').onclick = () => { state.chatHistory = []; openAiChat(); };
-    if ($('form-ai-chat')) $('form-ai-chat').addEventListener('submit', (e) => { e.preventDefault(); sendAiChatMessage($('ai-chat-input').value); });
+    if ($('form-ai-chat')) $('form-ai-chat').addEventListener('submit', (e) => {
+      e.preventDefault();
+      hideChatCodeSuggest();
+      sendAiChatMessage($('ai-chat-input').value);
+    });
+    if ($('ai-chat-input')) {
+      $('ai-chat-input').addEventListener('input', updateChatCodeSuggest);
+      $('ai-chat-input').addEventListener('focus', updateChatCodeSuggest);
+    }
     document.querySelectorAll('#ai-chat-chips [data-chatq]').forEach((chip) => { chip.onclick = () => sendAiChatMessage(chip.dataset.chatq); });
 
     // Blacklist UI bindings
@@ -2989,7 +3045,15 @@ SADECE şu temiz parçalardan seç ve JSON döndür: {"title":"","eventName":"",
     $('btn-week-prev').onclick = () => { state.weekOffset--; renderCalendar(); };
     $('btn-week-next').onclick = () => { state.weekOffset++; renderCalendar(); };
     $('btn-week-today').onclick = () => { state.weekOffset = 0; renderCalendar(); };
-    $('btn-cal-fill-week').onclick = fillEntireWeek;
+    if ($('cal-no-repeat-toggle')) {
+      $('cal-no-repeat-toggle').onchange = (e) => {
+        state.settings.noRepeatWeek = Boolean(e.target.checked);
+        saveLocal();
+        toast(state.settings.noRepeatWeek ? 'Haftalık tekrarsız planlama açıldı.' : 'Tekrar kullanım serbest bırakıldı.', '');
+      };
+    }
+    if ($('btn-cal-fill-empty')) $('btn-cal-fill-empty').onclick = () => fillEntireWeek(true);
+    $('btn-cal-fill-week').onclick = () => fillEntireWeek(false);
     $('form-plan').addEventListener('submit', handlePlanSubmit);
     $('btn-plan-ai-fill').onclick = () => {
       const c = pickOutfitForDay({ dateIso: $('plan-date').value, occasionText: $('plan-event-name').value, usedTopIds: [], usedBottomHistory: [], sameDayIds: [], excludedSignatures: [[...state.selectedPlanItemIds].sort().join('|')] });

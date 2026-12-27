@@ -2273,3 +2273,92 @@ textarea { resize: vertical; }
   .mannequin-static-stage { max-width: 100%; }
 }
 
+/* ==========================================================================
+   KILIK v8 — Gold Button Contrast, Weekly No-Repeat Toggle &
+   AI Chat Stock Code Autocomplete Bar
+   ========================================================================== */
+.btn-sparkle-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: #0b0c10;
+}
+
+.toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.toggle-pill input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+.toggle-pill:has(input:checked) {
+  border-color: rgba(212, 175, 55, 0.45);
+  background: var(--gold-soft);
+  color: var(--gold);
+}
+
+.chat-code-suggest {
+  display: flex;
+  gap: 6px;
+  padding: 7px 14px;
+  overflow-x: auto;
+  border-top: 1px solid var(--border);
+  background: var(--bg-card-solid);
+  flex-shrink: 0;
+  scrollbar-width: none;
+}
+.chat-code-suggest::-webkit-scrollbar { display: none; }
+.chat-code-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px 4px 4px;
+  border-radius: 999px;
+  border: 1px solid rgba(212, 175, 55, 0.35);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 0.72rem;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.chat-code-chip:hover {
+  border-color: var(--gold);
+  background: var(--gold-soft);
+}
+.chat-code-chip img {
+  width: 22px;
+  height: 26px;
+  border-radius: 999px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.chat-code-chip strong {
+  color: var(--gold);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.7rem;
+}
+
+@media (max-width: 480px) {
+  .cal-actions { gap: 6px; }
+  .cal-actions .btn-sm { padding: 6px 10px; font-size: 0.75rem; }
+  .toggle-pill { padding: 5px 9px; font-size: 0.73rem; }
+}
+

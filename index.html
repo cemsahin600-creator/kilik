@@ -209,6 +209,11 @@
             <div class="cal-actions">
               <button class="btn btn-sm btn-ghost" id="btn-week-today" type="button">Bu Hafta</button>
               <button class="btn btn-sm btn-ghost" id="btn-cal-blacklist" type="button">🚫 Yasaklılar (0)</button>
+              <label class="toggle-pill" for="cal-no-repeat-toggle" title="Tek adetli üst ve alt parçaları aynı hafta içinde tekrar kullanma">
+                <input type="checkbox" id="cal-no-repeat-toggle" checked>
+                <span>Tekrarsız</span>
+              </label>
+              <button class="btn btn-sm btn-silver" id="btn-cal-fill-empty" type="button">Boş Günleri Doldur</button>
               <button class="btn btn-sm btn-primary" id="btn-cal-fill-week" type="button">✨ Tüm Haftayı Doldur</button>
             </div>
           </div>
@@ -366,7 +371,7 @@
 
               <div class="mannequin-actions-3 mt-12">
                 <button class="btn btn-sm btn-silver" id="btn-mq-render" type="button">Anlık Önizleme</button>
-                <button class="btn btn-sm btn-gold" id="btn-mq-ai-tryon" type="button">✨ Gerçekçi AI ile Giydir</button>
+                <button class="btn btn-sm btn-gold" id="btn-mq-ai-tryon" type="button"><svg class="btn-sparkle-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.1 6.4L20.5 10.5l-6.4 2.1L12 19l-2.1-6.4L3.5 10.5l6.4-2.1L12 2zm7.5 13l1.1 3.4 3.4 1.1-3.4 1.1L19.5 24l-1.1-3.4-3.4-1.1 3.4-1.1L19.5 15z"/></svg>Gerçekçi AI ile Giydir</button>
                 <button class="btn btn-sm btn-primary" id="btn-mq-save-cal" type="button">Takvime Kaydet</button>
               </div>
               <button class="btn btn-sm btn-danger-ghost btn-full mt-8" id="btn-mq-ban" type="button">🚫 Bu Kombini Bir Daha Yapma</button>
@@ -779,7 +784,7 @@
 
         <div class="mannequin-actions-3 mt-12">
           <button class="btn btn-sm btn-silver" id="btn-modal-mq-instant" type="button">Anlık Önizleme</button>
-          <button class="btn btn-sm btn-gold" id="btn-modal-mq-ai" type="button">✨ Gerçekçi AI ile Giydir</button>
+          <button class="btn btn-sm btn-gold" id="btn-modal-mq-ai" type="button"><svg class="btn-sparkle-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.1 6.4L20.5 10.5l-6.4 2.1L12 19l-2.1-6.4L3.5 10.5l6.4-2.1L12 2zm7.5 13l1.1 3.4 3.4 1.1-3.4 1.1L19.5 24l-1.1-3.4-3.4-1.1 3.4-1.1L19.5 15z"/></svg>Gerçekçi AI ile Giydir</button>
           <button class="btn btn-sm btn-primary" id="btn-modal-mq-save" type="button">Takvime Kaydet</button>
         </div>
         <button class="btn btn-sm btn-danger-ghost btn-full mt-8" id="btn-modal-mq-ban" type="button">🚫 Bu Kombini Bir Daha Yapma</button>
@@ -850,6 +855,7 @@
         <button class="chip-btn" type="button" data-chatq="Hangi parçalarım şu an kirlide veya arşivde?">Kirli / Eski özeti</button>
       </div>
       <div class="chat-messages" id="ai-chat-messages"></div>
+      <div class="chat-code-suggest hidden" id="ai-chat-code-suggest" aria-label="Stok kodu önerileri"></div>
       <form class="chat-input-bar sticky-footer" id="form-ai-chat">
         <input type="text" id="ai-chat-input" placeholder="Örn: GML-01 ile hangi pantolon gider?" autocomplete="off">
         <button class="btn btn-primary btn-sm" id="btn-ai-chat-send" type="submit">Gönder</button>
